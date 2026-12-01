@@ -18,11 +18,11 @@ Answering your question about the Linux kernel network stack requires a structur
 |         ├───> [ 触发 硬件中断 (Hard IRQ) ]                                        |
 |         │             │                                                         |
 |         │             ▼                                                         |
-|         │       [ 执行 IRQ Handler ] ──> 禁用硬件中断，唤醒 NAPI                    |
+|         │       [ 执行 IRQ Handler ] ──> 禁用硬件中断(内核协议栈处理禁止硬中断)，NAPI  |
 |         │                                    │                                  |
 |         ▼                                    ▼                                  |
 |  [ eBPF / XDP Hook 点 ] <─────────── [ 触发 软中断 (SoftIRQ / NET_RX_SOFTIRQ) ]   |
-|  (网卡驱动层极速处理)                          │                                   |
+|  (网卡驱动层极速处理)                           │                                  |
 |         │ (XDP_PASS)                         ▼                                  |
 |         └─────────────────────────> [ napi_gro_receive() ]                      |
 |                                     (合并包/分配 sk_buff)                         |
@@ -35,8 +35,8 @@ Answering your question about the Linux kernel network stack requires a structur
 |  [ __netif_receive_skb() ] ──> [ TC (Traffic Control) Ingress Hook / eBPF ]     |
 |                                      │                                          |
 |                                      ▼                                          |
-|  [ 协议类型识别 (eth_type) ] ──> ARP 包 ──> [ arp_rcv() ]                         |
-|                               ──> IP 包  ──> [ ip_rcv() ] (进入网络层)            |
+|  [ 协议类型识别 (eth_type) ] ──> [如果 ARP 包] ──> [ arp_rcv() ]                   |
+|                              ──> [如果 IP 包]  ──> [ ip_rcv() ] (进入网络层)       |
 └────────────────────────────────────────────────┬────────────────────────────────┘
                                                  │
                                                  ▼
@@ -71,7 +71,7 @@ Answering your question about the Linux kernel network stack requires a structur
 |        │                                [ ip_output() / dev_queue_xmit() ]      |
 |        │                                       │                                |
 |        │                                       ▼                                |
-|        │                                [ 发送到目标网卡出站 (Egress) ]         |
+|        │                                [ 发送到目标网卡出站 (Egress) ]            |
 └────────┼────────────────────────────────────────────────────────────────────────┘
          │
          ▼

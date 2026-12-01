@@ -203,9 +203,7 @@ $$\text{数据包} = \underbrace{\text{网络包头 (Protocol Headers)}}_{\text{
 
 | 模块 | 传统 `read` + `write` | `sendfile` (零拷贝) | 说明 |
 | --- | --- | --- | --- |
-| **Payload 数据** | **2 次 CPU 拷贝**<br>
-
-<br>(Page Cache $\rightarrow$ User $\rightarrow$ skb) | **0 次 CPU 拷贝** | 文件的海量数据字节完全不经过 CPU 拷贝，由 DMA 直接从内存送往网卡。 |
+| **Payload 数据** | **2 次 CPU 拷贝**(Page Cache $\rightarrow$ User $\rightarrow$ skb) | **0 次 CPU 拷贝** | 文件的海量数据字节完全不经过 CPU 拷贝，由 DMA 直接从内存送往网卡。 |
 | **TCP/IP 协议头** | CPU 在内核构建并写入 | **CPU 在内核构建并写入** | 必须由 CPU 按照协议栈逻辑填充（源端口、序列号、校验和等）。 |
 | **`skb` 结构体** | 内核分配并经过完整协议栈 | **内核分配并经过完整协议栈** | 路由查找、iptables/Netfilter、QDisc 排队规则**全都要走一遍**。 |
 
