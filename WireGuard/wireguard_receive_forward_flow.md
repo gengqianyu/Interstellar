@@ -1,101 +1,138 @@
-# WireGuard 接收端（服务端）数据包处理与转发流程解析
+# WireGuard 接收端（服务端）解密、转发与回程闭环解析
 
-本文详细解析 WireGuard（特别是以 `wireguard-go` 为代表的用户态实现）在作为 VPN 服务端时，接收数据包、解密校验以及通过系统内核进行 NAT 转发的全过程。
-
-同时，针对容易产生误解的 **“用户态程序是否会过滤非本机网段流量”** 以及 **“数据包如何递交给操作系统”** 进行深入剖析。
+本文详细解析 WireGuard（以 `wireguard-go` 用户态实现为主，Linux 内核态机制同理但无跨态拷贝）在作为 VPN 网关/服务端时，如何接收密文、执行多层校验、写入虚拟网卡，以及**操作系统内核如何按正确顺序完成路由决策、转发与 NAT（网络地址转换）回程闭环**。
 
 ---
 
 ## 一、 常见误区与正确机制对比
 
 ### ❌ 常见误区
-> **误区观念**：当 `wireguard-go` 收到外层 UDP 包并解密后，如果发现解密出来的目标 IP（如公网 IP `8.8.8.8`）与服务端本地 TUN 网卡的 IP/网段不一致，`wireguard-go` 用户态程序**不会**把数据包写入 TUN 设备（`tun_fd`），而是直接在后台绕过 TUN 设备交给系统进行转发。
+
+> 当 `wireguard-go` 收到外层 UDP 包并解密后，如果发现目的 IP（如公网 `8.8.8.8`）不在服务端本地 TUN 网卡的网段内，`wireguard-go` 不会将其写入 TUN 设备，而是自己在用户态悄悄转发出去。
 
 ### ✅ 正确机制
-> **底层事实**：`wireguard-go` **无论如何都会把解密成功且校验通过的数据包写入 TUN 设备的 `fd`**。
-> 
-> WireGuard 的定位仅仅是一张**虚拟三层网卡（L3 Network Interface）**，它的职责非常单一：**加解密与源 IP 校验**。它完全不关心数据包的目的 IP 是给本机的、还是需要转发给公网的——目的 IP 的路由决策、防火墙过滤以及 NAT 转换，**100% 由操作系统内核的网络协议栈接管**。
+
+> **`wireguard-go` 对所有“通过验签、防重放与源 IP 校验且非 Keepalive 空包”的解密报文，一律原样写入 TUN 设备。**  
+> WireGuard 的职责极其单一：加解密与源 IP 访问控制（Cryptokey Routing）。它**完全不关心目的 IP 是本机还是公网**——目的 IP 的路由决策、TTL 递减、防火墙过滤与 SNAT/MASQUERADE 转换，**100% 由操作系统内核网络协议栈接管**。
 
 ---
 
-## 二、 完整接收与转发流程（Inbound & Forwarding Lifecycle）
+## 二、 完整接收、转发与公网回程闭环图
 
-假设场景：
-* **客户端虚拟 IP**：`10.0.0.2`（配置在服务端的 `AllowedIPs = 10.0.0.2/32` 中）
-* **服务端虚拟 IP**：`192.168.1.1`（TUN 设备 IP）
-* **目标地址**：客户端试图访问公网 IP `8.8.8.8`
+假设教学拓扑如下：
 
-整体流量走向图：
+- **客户端虚拟 IP**：`10.0.0.2`（配置在服务端对该 Peer 的 `AllowedIPs = 10.0.0.2/32` 中）
+- **服务端虚拟接口 IP**：`192.168.1.1`（刻意选用与客户端**异网段**的地址以说明常见坑）
+- **服务端物理网卡 `eth0`**：内网/公网出口 IP（示例记为 `203.0.113.1`）
+- **目标公网地址**：`8.8.8.8`
 
-```text
-[公网传输的 UDP 密文包]
-        │
-        ▼
-[1. 物理网卡 eth0 (UDP :51820)]
-        │
-        ▼
-[2. wireguard-go 用户态进程]
-        │  ├─ 2.1 提取外层 UDP 报文并进行 ChaCha20-Poly1305 解密
-        │  ├─ 2.2 校验解密包的源 IP (10.0.0.2) 是否属于该 Peer 的 AllowedIPs
-        │  └─ 2.3 调用 write(tun_fd, packet) 将明文包写入 TUN 设备
-        ▼
-[3. TUN 虚拟设备 (utunX / wg0)]
-        │
-        ▼
-[4. 操作系统内核网络协议栈 (L3 路由 & iptables/nftables)]
-        │  ├─ 4.1 检查目的 IP (8.8.8.8)：发现不是本机 TUN 的 IP
-        │  ├─ 4.2 检查 IP Forwarding：确认 net.ipv4.ip_forward == 1
-        │  ├─ 4.3 路由查找 (Routing Lookup)：确认 8.8.8.8 的出口为物理网卡 eth0
-        │  └─ 4.4 执行 iptables MASQUERADE (源 IP 从 10.0.0.2 改为 服务端公网 IP)
-        ▼
-[5. 物理网卡 eth0] ───> 发往公网 8.8.8.8
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as 客户端(10.0.0.2)
+    participant WG as 服务端 wireguard-go
+    participant TUN as TUN 接口(wg0/utun)
+    participant Kernel as 服务端内核协议栈(Netfilter/路由)
+    participant Pub as 公网目标(8.8.8.8)
+
+    Note over Client,Pub: 去程：接收密文 → 解密与多层校验 → 写 TUN → 正确内核转发顺序
+    Client->>WG: 1. 外层 UDP 密文包(目标 UDP :51820)
+    WG->>WG: 2. Poly1305 验签 + Counter 防重放窗口 + 180s 有效期检查
+    WG->>WG: 3. ChaCha20 解密得内层明文包(SRC=10.0.0.2, DST=8.8.8.8)
+    WG->>WG: 4. 非 Keepalive 空包，且 SRC(10.0.0.2) 匹配该 Peer 的 AllowedIPs
+    WG->>TUN: 5. write(tun_fd) 写入明文包(macOS 需加 4B 协议族头)
+    TUN->>Kernel: 6. 内核收包：PREROUTING(Conntrack) → 路由决策(ip_route_input)
+    Note right of Kernel: 反向路径检查(rp_filter)需能匹配 10.0.0.2/32 dev wg0！
+    Kernel->>Kernel: 7. ip_forward(): 检 net.ipv4.ip_forward==1，TTL 减 1
+    Kernel->>Kernel: 8. FORWARD 链放行 → POSTROUTING(SNAT/MASQUERADE) 改 SRC=203.0.113.1
+    Kernel->>Pub: 9. 经物理网卡 eth0 发往公网 8.8.8.8
+
+    Note over Client,Pub: 回程：Conntrack 逆向还原 → 路由回 wg0 → 加密回客户端
+    Pub-->>Kernel: 10. 响应包返回(SRC=8.8.8.8, DST=203.0.113.1)
+    Kernel->>Kernel: 11. PREROUTING 命中 Conntrack，逆向还原 DST=10.0.0.2
+    Kernel->>Kernel: 12. 路由查找命中 10.0.0.2/32 dev wg0，经 FORWARD 链进入 wg0
+    Kernel->>TUN: 13. 推送响应明文包(8.8.8.8 → 10.0.0.2)至 TUN
+    TUN->>WG: 14. read(tun_fd) 读取明文包，按目的 IP 10.0.0.2 查 AllowedIPs
+    WG->>Client: 15. ChaCha20-Poly1305 加密并经外层 UDP 发回客户端
 ```
 
 ---
 
-## 三、 各阶段详细步骤拆解
+## 三、 各阶段关键细节与易错点排查
 
-### 阶段 1：UDP 密文接收与用户态处理 (`wireguard-go`)
+### 阶段 1：写入 TUN 前的所有丢包 / 直接消费原因
 
-1. **物理 Socket 监听**：
-   `wireguard-go` 监听在物理网卡绑定的 UDP 端口（如 `51820`），接收外层数据包。
-2. **解密与安全校验（Cryptokey Filtering）**：
-   * 使用与该 Peer 协商好的对称密钥解密出**原始明文 IP 包**（源 IP: `10.0.0.2`，目的 IP: `8.8.8.8`）。
-   * **安全校验（反 IP 欺骗）**：`wireguard-go` 校验解密出来的源 IP `10.0.0.2` 是否存在于该 Peer 的 `AllowedIPs` 配置中。
-     * 若**在**白名单中：校验通过，继续处理。
-     * 若**不在**白名单中：直接静默丢弃（Drop），不进行后续任何操作。
-3. **写入 TUN 设备（关键点）**：
-   * 校验通过后，`wireguard-go` 调用系统调用 `write(tun_fd, buf, len)`，将明文 IP 包**无脑写入** TUN 设备的字符文件描述符。
-   * **注意**：此时 `wireguard-go` 的处理逻辑完全结束，它不会去判断 `8.8.8.8` 是否属于 TUN 网卡网段。
+除了“源 IP 不在 `AllowedIPs` 中”之外，以下任何一条都会让数据包在**进入 TUN 之前**就被丢弃或直接消费掉（这是排错时极易漏掉的清单）：
+
+1. **Receiver Index 未知或密钥已过期（180 秒）**：报文携带的密钥索引不存在，或对应会话密钥已超过 `REJECT_AFTER_TIME = 180s`（或消息数超限）被作废。
+2. **Poly1305 验签失败**：密文或 16 字节关联报头在传输中被篡改、损坏或密钥不匹配，认证失败直接丢弃。
+3. **重放窗口拦截（Replay Protection）**：报头中的 64 位 `Counter` 重复或落后于接收端滑动窗口（Sliding Window），直接丢弃。
+4. **Keepalive 空包直接消费**：解密后如果明文载荷长度为 **0 字节**（整包 32 字节），说明它是保活/握手确认空包；此时协议栈已完成会话刷新与漫游 Endpoint 更新，**直接消费掉，不会写入 TUN 设备**。
+5. **Cryptokey Routing 源 IP 校验失败**：解密出的明文包源 IP（如 `10.0.0.2`）未出现在发送方 Peer 的 `AllowedIPs` 中（或被最长前缀匹配归属给了另一个 Peer），静默丢弃以防 IP 欺骗。
+
+### 阶段 2：写入 TUN 时的平台格式差异
+
+- **Linux（`IFF_NO_PI` 模式）**：直接向 `/dev/net/tun` 的 `fd` 写入裸 IP 数据包（无额外前缀头）。
+- **macOS（`utun` 控制套接字）**：每次 `write()` 必须在明文 IP 包前面附带 **4 字节大端序协议族头**（IPv4 为 `0x00 0x00 0x00 0x02`，IPv6 为 `0x00 0x00 0x00 0x1e`），否则内核会拒绝接收或返回错误。
+
+### 阶段 3：内核真实转发执行顺序（重要纠错）
+
+> [!IMPORTANT]
+> **纠正原笔记中的顺序错误**：Linux 内核在收到非本机包时，**并不是**“先检查 `ip_forward==1` 再做路由查找”，而是**先经 `PREROUTING` 与路由决策确定该包是“本地递交”还是“转发”**，只有决定走转发分支后才会调用 `ip_forward()` 检查开关并递减 TTL（Time To Live，生存时间，每经过一跳路由器减 1 防止环路）。
+
+完整真实顺序如下：
+
+```mermaid
+flowchart TB
+    subgraph Netfilter["Linux 内核 Netfilter 与路由转发管线"]
+        PreRouting["PREROUTING 链<br/>含 Conntrack 与 DNAT"]
+        RouteDec{"路由决策<br/>ip_route_input()"}
+        LocalIn["本地递交 (INPUT 链)<br/>交付本机 Socket"]
+        IpFwd["ip_forward()<br/>检查 net.ipv4.ip_forward == 1，TTL - 1"]
+        FwdChain["FORWARD 链<br/>防火墙过滤规则检查"]
+        PostRoute["POSTROUTING 链<br/>执行 SNAT / MASQUERADE<br/>源 IP 改为出口网卡 IP"]
+        Eth0Out["物理网卡 eth0<br/>发送至公网"]
+
+        PreRouting --> RouteDec
+        RouteDec -->|"目的 IP 属于本机"| LocalIn
+        RouteDec -->|"目的 IP 非本机"| IpFwd
+        IpFwd --> FwdChain --> PostRoute --> Eth0Out
+    end
+```
+
+### 阶段 4：异网段场景必须添加返回路由（防 `rp_filter=1` 静默丢包！）
+
+> [!CAUTION]
+> **本例中的隐形杀手**：客户端 IP 是 `10.0.0.2`，而服务端 TUN 接口 IP 是异网段的 `192.168.1.1`。  
+> 如果服务端**没有**显式配置路由 `ip route add 10.0.0.2/32 dev wg0`，会同时引发两个致命故障：
+> 1. **去程被严格反向路径过滤静默丢弃**：许多 Linux 发行版默认开启严格模式 **`rp_filter = 1`**（Reverse Path Filtering，内核收到包时反查“如果我要回包给源 IP `10.0.0.2`，出口是不是进来的这张网卡 `wg0`”）。缺少路由会导致内核认为 `10.0.0.2` 应从默认网关 `eth0` 出去而非 `wg0`，于是**在路由决策阶段直接静默丢弃去程包**（连 `FORWARD` 链都进不去，极难排查）！
+> 2. **回程不可达**：即使关闭了 `rp_filter`，当 `8.8.8.8` 的响应包返回并在 `PREROUTING` 被 Conntrack 逆向还原目的 IP 为 `10.0.0.2` 后，内核查不到 `10.0.0.2/32 dev wg0` 路由，同样无法把回程包送回 `wg0`。
+
+```bash
+ip route add 10.0.0.2/32 dev wg0
+```
+
+### 阶段 5：公网回程闭环配置清单
+
+要让上述转发完整跑通，服务端除 WireGuard 配置外至少需满足三项条件：
+
+```bash
+# 1. 开启内核 IPv4 转发
+sysctl -w net.ipv4.ip_forward=1
+
+# 2. 确保服务端路由表存在指向客户端虚拟 IP 的路由（使用 wg-quick 时会自动添加）
+ip route add 10.0.0.2/32 dev wg0
+
+# 3. 放行 FORWARD 链并对出口流量执行 MASQUERADE（SNAT）
+iptables -A FORWARD -i wg0 -o eth0 -j ACCEPT
+iptables -A FORWARD -i eth0 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -t nat -A POSTROUTING -s 10.0.0.2/32 -o eth0 -j MASQUERADE
+```
 
 ---
 
-### 阶段 2：内核网络协议栈路由与 NAT 转发
+## 四、 核心总结
 
-数据包被写入 `tun_fd` 后，在操作系统内核视角下，这等同于 **“网卡 `wg0` / `utun` 接收到了一个正常的入站 IP 数据包”**。
-
-1. **L3 入站检查与目的地址判断**：
-   内核协议栈提取 IP 报头，检查目的地址 `8.8.8.8`：
-   * 内核发现 `8.8.8.8` 既不是 `192.168.1.1`，也不是本机的任何其他网卡 IP。
-2. **IP 转发判断（IP Forwarding）**：
-   * 内核检查系统参数 `net.ipv4.ip_forward`：
-     * 若未开启（`0`）：内核直接丢弃该数据包。
-     * 若已开启（`1`）：内核将该包标记为“需要转发的数据包”，送入转发流程（`FORWARD` 链）。
-3. **路由查找（Routing Lookup）**：
-   内核查阅系统主路由表，寻找匹配 `8.8.8.8` 的最佳下一跳。匹配到默认网关，确定出口网卡为物理网卡 **`eth0`**。
-4. **iptables / nftables 防火墙与 NAT 处理**：
-   数据包流经 Linux 内核网络过滤框架：
-   * **`FORWARD` 链**：评估防火墙规则，允许流量通行。
-   * **`POSTROUTING` 链（SNAT / MASQUERADE）**：
-     * 触发 `iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE` 规则。
-     * 内核修改数据包的 IP 报头：将**源 IP 从 `10.0.0.2` 替换为服务端物理网卡的公网 IP**（如 `203.0.113.1`），并记录连接追踪表（Conntrack）。
-5. **物理网卡发出**：
-   修改后的数据包被送往 `eth0` 网卡驱动，正式通过物理链路发往公网 `8.8.8.8`。
-
----
-
-## 四、 总结
-
-1. **WireGuard 不做高级路由决策**：`wireguard-go` 作为一个 L3 隧道程序，它的生命周期在把解密包 `write()` 进 TUN 设备时就已结束。
-2. **跨网段流量依赖内核**：服务端能否把异网段流量发往公网，完全取决于**操作系统内核是否开启了 IP 转发（`ip_forward=1`）** 以及 **是否配置了正确的 NAT/MASQUERADE 规则**。
-3. **唯一会丢包的原因**：在写入 TUN 之前，WireGuard 过滤数据包的**唯一依据是源 IP（Source IP）是否符合 `AllowedIPs`**，而不是目的 IP。
+1. **WireGuard 职责极简**：解密 → 多层安全校验（索引/180s/Poly1305/防重放/`AllowedIPs` 源 IP）→ 丢弃 0B Keepalive → 其余全部 `write()` 进 TUN/utun（注意 macOS 的 4B 协议族头）。
+2. **内核转发顺序固定**：`PREROUTING` → **路由决策 (`ip_route_input`)** → `ip_forward()`（查开关、TTL-1）→ `FORWARD` → `POSTROUTING`（SNAT/MASQUERADE）→ 物理网卡。
+3. **异网段必备回程路由**：务必确保 `10.0.0.2/32 dev wg0` 存在，否则严格 `rp_filter=1` 会静默丢弃去程包且回程包找不到隧道入口。

@@ -1,236 +1,231 @@
-太棒了！把数据包从**发送端应用层**出站（Egress）到**网卡物理发送**的全过程补齐，你就在脑海里构建出了 Linux 网络协议栈**闭环的完整全景图**。
+# Linux 内核网络协议栈出站（Egress）发包全链路详解
 
-与入站（Ingress）的“中断驱动+轮询拉取”不同，出站（Egress）本质上是**主动的“系统调用驱动+层层封装”**。
-
----
-
-## 1. Linux 内核网络出站 (Egress) 完整流程图
-
-数据包从用户态通过系统调用下沉，经过 Socket 缓存、TCP/UDP 封装、IP 路由与防火墙、L2 邻居表（ARP）、QDisc 队列，最后交由驱动映射 DMA 并触发网卡发包。
-
-[ 用户态进程 (User Space App) ]
-  执行 write() / send() / sendto()
-        │
-        ▼  (内存拷贝: Copy from User)
-┌─────────────────────────────────────────────────────────────────────────────────┐
-| 1. 套接字与传输层 (Socket & Layer 4 - TCP/UDP)                                    |
-|                                                                                 |
-|  [ sys_sendmsg() / inet_sendmsg() ]                                             |
-|        │                                                                        |
-|        ├─── UDP 途径 ──> [ udp_sendmsg() ] ──> 构建 UDP 头                        |
-|        └─── TCP 途径 ──> [ tcp_sendmsg() ] ──> 写入发送队列 (sk_write_queue)       |
-|                                                     │                           |
-|                                                     ▼                           |
-|                                          [ tcp_push_pending_frames() ]          |
-|                                          (拥塞控制/滑动窗口/构建 TCP 头)            |
-└────────────────────────────────┬────────────────────────────────────────────────┘
-                                 │
-                                 ▼
-┌─────────────────────────────────────────────────────────────────────────────────┐
-| 2. 网络层 (Network Layer / Layer 3 - IP)                                         |
-|                                                                                 |
-|  [ ip_queue_xmit() (TCP) / ip_send_skb() (UDP) ]                                |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 路由查找 (ip_route_output_ports) ] ──> 确定出口网卡、源/目的 IP、下一跳            |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ Netfilter Hook 1: NF_INET_LOCAL_OUT ] (raw -> mangle -> nat -> filter)       |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ ip_output() ] ──> 填充 IP 头部 (TTL, Checksum, Protocol)                      |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ Netfilter Hook 2: NF_INET_POST_ROUTING ] (mangle -> nat / SNAT)              |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ ip_finish_output() ] ──> 分片检查 (ip_fragment) 或 GSO 处理                    |
-└────────────────────────────────┬────────────────────────────────────────────────┘
-                                 │
-                                 ▼
-┌─────────────────────────────────────────────────────────────────────────────────┐
-| 3. 链路层 & 排队规则 (Link Layer / Layer 2 & QDisc)                               |
-|                                                                                 |
-|  [ ip_finish_output2() ]                                                        |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 邻居表/ARP 查找 (__ipv4_neigh_lookup) ] ──> 获取下一跳的目标 MAC 地址             |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 构建二层以太网头 (eth_header) ] ──> 填入 Src MAC, Dst MAC, EtherType            |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ dev_queue_xmit() ] ──> [ TC (Traffic Control) Egress Hook / eBPF ]           |
-|                                      │                                          |
-|                                      ▼                                          |
-|  [ 排队规则 QDisc (Queueing Discipline) ] (如 fq_codel / pfifo_fast 限速排队)      |
-└────────────────────────────────┬────────────────────────────────────────────────┘
-                                 │
-                                 ▼
-┌─────────────────────────────────────────────────────────────────────────────────┐
-| 4. 网卡驱动与硬件发送层 (Driver & NIC Hardware)                                    |
-|                                                                                 |
-|  [ 驱动发送入口 (ndo_start_xmit) ]                                                |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ DMA 映射 (dma_map_single) ] ──> 将 skb 虚拟内存映射为网卡可读的物理地址            |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 挂载到发送环形缓冲区 (Tx Ring Buffer) ]                                         |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 敲响网卡门铃 (Doorbell Register Write) ] ──> 告知网卡有新数据可以发送              |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 物理网卡 (NIC) ] ──(DMA 读内存)──> 转换为电/光信号发送至网线                       |
-|        │                                                                        |
-|        ▼                                                                        |
-|  [ 触发 Tx 完成中断 (Tx Interrupt) ] ──> 清理 Tx Ring Buffer，释放 skb 内存         |
-└─────────────────────────────────────────────────────────────────────────────────┘
+与入站（Ingress）的“硬件中断驱动 + 轮询拉取”不同，出站（Egress）本质上是**由用户态系统调用主动驱动、自顶向下层层封装**的过程。数据包从应用程序下沉，依次经过 Socket 缓存、传输层、网络层（路由 + Netfilter）、链路层（邻居/ARP + `eth_header()`）、TC Egress 与 QDisc 排队规则，最终经网卡驱动 DMA 映射后发送至物理介质。
 
 ---
 
-## 2. 出站五大核心阶段深度拆解
+## 一、Linux 内核出站（Egress）完整架构流程图
 
-### 阶段一：应用层发起与内核态切换 (User Space $\rightarrow$ Syscall)
+```mermaid
+flowchart TB
+    subgraph UserZone["用户态进程 (User Space App)"]
+        AppSend(["用户态应用<br/>write() / send() / sendto() / sendmsg()"])
+    end
 
-1. **系统调用触发：**
+    subgraph L4Out["1. Socket 与传输层 (Layer 4 - TCP / UDP)"]
+        SysSend["sys_sendmsg() / inet_sendmsg()"]
+        UdpSend["UDP: udp_sendmsg()<br/>先查路由 -> ip_make_skb() -> udp_send_skb()<br/>常使用 sock_alloc_send_skb()"]
+        TcpSend["TCP: tcp_sendmsg()<br/>sk_stream_alloc_skb() / sk_page_frag<br/>入 sk_write_queue -> tcp_write_xmit() (滑动窗口/拥塞控制/TSO)<br/>原 skb 留 tcp_rtx_queue，skb_clone() 副本下发"]
 
-* 应用层程序调用 `write(fd, buf, len)` 或 `sendto()`。
-* CPU 从用户态切换到内核态，进入 `sys_sendmsg()` 系统调用入口，再通过 `inet_sendmsg()` 路由给对应协议的发送接口。
+        SysSend --> UdpSend
+        SysSend --> TcpSend
+    end
 
-1. **分配 `skb` 并拷贝数据：**
+    subgraph L3Out["2. 网络层 (Layer 3 - IPv4)"]
+        TcpIpOut["TCP: __ip_queue_xmit()<br/>查路由 -> 立即构建 IP 头"]
+        UdpIpOut["UDP: ip_send_skb()<br/>路由与 IP 头已在 ip_make_skb() 完成"]
+        IpLocalOut["ip_local_out()<br/>计算 IPv4 头校验和 -> 触发 NF_INET_LOCAL_OUT (OUTPUT)<br/>若 DNAT 改了目的 IP，重查路由"]
+        IpOutput["ip_output()<br/>触发 NF_INET_POST_ROUTING (mangle -> nat / SNAT)"]
+        IpFinish["ip_finish_output()<br/>仅超 MTU 的 UDP/ICMP (DF=0) 走 ip_fragment()"]
 
-* **分配内存：** 内核调用 `sock_alloc_send_skb()` 为这个待发送的数据包 分配 `sk_buff` 结构体以及连续的数据缓冲区。
-* **数据拷贝 (`copy_from_user`)：** 用户态内存区域（`buf`）中的数据 被拷贝到 内核分配的 `skb` 数据缓冲区（Data Buffer）中。
-* *注：如果使用了 `sendfile` 或 `zero-copy` 技术，可以绕过这次内存拷贝，直接将 Page 挂在 `skb` 的分片结构（`skb_shinfo`）上。*
+        TcpIpOut --> IpLocalOut
+        UdpIpOut --> IpLocalOut
+        IpLocalOut --> IpOutput
+        IpOutput --> IpFinish
+    end
 
----
+    subgraph L2Out["3. 链路层通用层、TC Egress 与 QDisc"]
+        ArpLookup["ip_finish_output2()<br/>邻居子系统查 ARP 表获取下一跳 MAC"]
+        EthHdr["eth_header()<br/>skb_push(14B) 压入以太网帧头 (Src/Dst MAC + EtherType)"]
+        DevXmit["__dev_queue_xmit()"]
+        TCEgress["TC Egress Hook / eBPF (sch_handle_egress)<br/>位于 QDisc 之前"]
+        QDisc[("QDisc 排队规则<br/>如 fq_codel / pfifo_fast 整形/限速")]
 
-### 阶段二：传输层封装 (Layer 4 - TCP/UDP)
+        ArpLookup --> EthHdr
+        EthHdr --> DevXmit
+        DevXmit --> TCEgress
+        TCEgress --> QDisc
+    end
 
-根据 Socket 类型的不同（SOCK_STREAM 或 SOCK_DGRAM），处理逻辑有所差异：
+    subgraph L1Out["4. 驱动与网卡硬件发送层 (Driver & NIC Hardware)"]
+        ValidateSkb["validate_xmit_skb()<br/>GSO 纯软件延迟分段 (CPU 切片) / 校验和检查"]
+        StartXmit["ndo_start_xmit()<br/>DMA 映射 -> 填 Tx Ring -> 敲 Doorbell 寄存器"]
+        NicTx["物理网卡 NIC<br/>DMA 读帧 -> 硬件算 L4 校验和 (CHECKSUM_PARTIAL)<br/>追加 4B FCS 与 8B Preamble/SFD -> 发送光电信号"]
+        TxDone["Tx 完成中断 / NAPI<br/>解 DMA 映射 -> napi_consume_skb() 释放克隆 skb"]
+        AckFree["后续收到对端 ACK<br/>tcp_clean_rtx_queue() 释放重传队列原 skb 与数据页"]
 
-#### 1. UDP 路径 (`udp_sendmsg()`)
+        ValidateSkb --> StartXmit
+        StartXmit --> NicTx
+        NicTx --> TxDone
+        NicTx --> AckFree
+    end
 
-* UDP 是无连接的，处理非常直接：
-* 计算 UDP 报文头部（包含源端口、目的端口、数据长度）。
-* 填充 UDP Checksum（校验和）。
-* 直接把构建好的 `skb` 传递给三层的 `ip_send_skb()`。
-
-#### 2. TCP 路径 (`tcp_sendmsg()`)
-
-* TCP 必须保证可靠传输与拥塞控制：
-* 数据包**不会立刻发出去**，而是先追加到该 Socket 的发送队列 `sk_write_queue` 中。
-* **触发发送 (`tcp_push_pending_frames()`)：** 结合 **Nagle 算法**、**滑动窗口（Sliding Window）** 和 **拥塞窗口（cwnd）** 决定现在是否可以发送，发送多少字节。
-* **填充 TCP Header：** 设置序列号（Sequence Number）、确认号（ACK Number）、标志位（SYN/ACK/FIN/PSH）、窗口大小（Window Size）等。
-* 调用 `ip_queue_xmit()` 将数据推送到网络层。
-
----
-
-### 阶段三：网络层路由与防火墙 (Layer 3 - IPv4)
-
-数据包到达网络层后，开始经历 Netfilter 和 IP 协议栈的加工：
-
-1. **路由查找 (`ip_route_output_ports()`)：**
-
-* 内核查找路由表（FIB），根据目的 IP 地址确定：
-* 从**哪张网卡**发出去（Output Device）。
-* **源 IP 地址**应该填什么。
-* 数据包的**下一跳（Next Hop）IP 地址**是谁。
-
-1. **Netfilter Hook 1：`NF_INET_LOCAL_OUT` (OUTPUT 链)**
-
-* 数据包穿过 iptables 的 **`raw` $\rightarrow$ `mangle` $\rightarrow$ `nat (OUTPUT)` $\rightarrow$ `filter` $\rightarrow$ `security**` 表。
-* **应用：** 本地发出的流量匹配规则，或者做 DNAT（如本地发出的请求被重定向到特定端口）。
-* *注意：如果在 OUTPUT 链中发生了 DNAT（改了目的 IP），内核会在此处触发二次路由重新查找。*
-
-1. **构建 IP 头部 (`ip_output()`)：**
-
-* 填充 IP 头字段：IP 版本号（IPv4）、TTL（默认 64）、Protocol（6-TCP / 17-UDP）、源 IP、目的 IP、计算 IP 头校验和。
-
-1. **Netfilter Hook 2：`NF_INET_POST_ROUTING` (POSTROUTING 链)**
-
-* 数据包穿过 iptables 的 **`mangle` $\rightarrow$ `nat (POSTROUTING)**` 表。
-* **经典应用：SNAT / MASQUERADE**。把 本地私网 IP 替换为 宿主机出口网卡的公网 IP。
-
-1. **分片处理 (Fragmentation) 或 GSO：**
-
-* 如果数据包大小大于网卡 MTU（例如 1500 字节）：
-* **若开启了网卡硬件 Offload（TSO/GSO）：** 保持巨型包不动，直接交给网卡去切片（性能极高）。
-* **若未开启：** 调用 `ip_fragment()` 将大 `skb` 拆分成多个小于 MTU 的小 IP 分片包，分别填充分片偏移量。··～
+    AppSend -->|"系统调用陷入内核 + copy_from_user"| SysSend
+    TcpSend --> TcpIpOut
+    UdpSend --> UdpIpOut
+    IpFinish --> ArpLookup
+    QDisc --> ValidateSkb
+```
 
 ---
 
-### 阶段四：二层邻居表与排队规则 (Layer 2 & QDisc)
+## 二、出站五大核心阶段深度拆解
 
-1. **查找下一跳 MAC 地址 (`ip_finish_output2()`)：**
+### 阶段一：系统调用与内存分配（区分 TCP 与 UDP）
 
-* 数据包需要封装成以太网帧，内核去**邻居表（ARP Table - `__ipv4_neigh_lookup_noref()`）** 查询下一跳 IP 对应的 MAC 地址。
-* **如果命中：** 直接拿到目的 MAC 地址。
-* **如果未命中：** 将该 `skb` 挂起，触发一次 ARP Request 广播，拿到 MAC 地址后再继续。
+应用程序调用 `write()` / `send()` / `sendto()` / `sendmsg()` 陷入内核，经 `inet_sendmsg()` 分发至对应协议栈：
 
-1. **填充二层帧头 (`eth_header()`)：**
+- **TCP 分配方式**：主要使用 **`sk_stream_alloc_skb()`** 创建 `sk_buff` 元数据，并利用 Socket 缓存的 **`sk_page_frag`（页分片分配器）** 把多次小写入聚合成连续的物理页片段，避免频繁向内核伙伴系统申请内存。
+- **UDP / RAW 分配方式**：主要使用 **`sock_alloc_send_skb()`** 分配 `sk_buff` 与线性数据缓冲区（或配合 `ip_append_data()` 构建）。
+- **用户态数据拷贝**：调用 `copy_from_user()` 把用户缓冲区的字节拷贝到内核缓冲区（若是 `sendfile()` 零拷贝，则直接把 Page Cache 物理页挂载到 `skb_shared_info->frags[]`）。
 
-* 在 `skb` 头部前面推入（`skb_push`）14 字节的以太网头：
-* 目标 MAC 地址（Dst MAC）
-* 源 MAC 地址（Src MAC，即本机出口网卡的 MAC）
-* 协议类型（EtherType，如 `0x0800` IPv4）
+### 阶段二：传输层封装（L4 - TCP vs UDP）
 
-1. **TC (Traffic Control) Egress Hook 与 QDisc 入列：**
+#### 1. UDP 路径（`udp_sendmsg()`）
 
-* 数据包进入 `dev_queue_xmit()`，首先会触发 **TC Egress Hook**（eBPF 程序可以在这里拦截或改写出站数据包）。
-* **QDisc（Queueing Discipline 排队规则）：** 数据包被推入网卡的排队规则队列（如 `pfifo_fast` 经典三队列、`fq_codel` 流量整形）。这是 Linux 进行 QoS 流量限速、优先级调度的核心机制。
+UDP 是无连接的，**先查路由再封装发送**：
+
+1. **路由查找**：调用 `ip_route_output_flow()` 查路由表，确定出口网卡、源 IP 和下一跳。
+2. **构建 `skb`（必要时分片）**：调用 **`ip_make_skb()`** 把用户数据装配成 `skb` 链（若未启用 `DF` 且总长大于出口 MTU，直接按 IP 分片大小切开）。
+3. **填充 UDP 头与校验和**：调用 **`udp_send_skb()`** 压入 8 字节 UDP 头部并计算校验和（若开启硬件校验和卸载，则先计算伪首部校验和）。
+4. **交付网络层**：直接调用 **`ip_local_out()`**。
+
+#### 2. TCP 路径（`tcp_sendmsg()` → `tcp_write_xmit()`）
+
+TCP 必须保障可靠传输、有序性与拥塞控制：
+
+1. 数据先追加到 Socket 发送/写队列 **`sk_write_queue`**（并受发送缓冲区 **`sk_sndbuf`** 上限约束）。
+2. **`tcp_write_xmit()`** 结合 Nagle 算法、对端接收窗口（rwnd）与本端拥塞窗口（cwnd）判断是否发送以及一次发多少字节（开启 TSO/GSO 时可一次发出最大 64KB 巨型段）。
+3. **发送前执行 `skb_clone()`（关键机制）**：
+   - 在真正把报文下发给 IP 层之前（`__tcp_transmit_skb()`），TCP **克隆一份 `skb`**。
+   - **原始 `skb`** 留在重传队列 **`tcp_rtx_queue`** 中，等待对端 ACK（确认报文）到来；如果丢包超时，随时可以再次克隆重传。
+   - **克隆 `skb`** 填充 TCP 头部（源/目的端口、Seq、Ack、标志位、窗口、时间戳选项）后，交付网络层的 `__ip_queue_xmit()`。
+
+### 阶段三：网络层路由、IP 头构建与 Netfilter（纠正核心顺序）
+
+> **重大内核顺序纠错**：很多文章误以为“TCP 在 `OUTPUT` 链之后才在 `ip_output()` 里构建 IP 头”。实际上在 Linux 内核中：
+> - **`__ip_queue_xmit()` 查完路由后立刻就构建了 IPv4 头部**；
+> - **`ip_local_out()` 负责计算 IPv4 头部校验和，然后再触发 `NF_INET_LOCAL_OUT`（`OUTPUT` 链）**；
+> - 若 `OUTPUT` 链发生 DNAT 修改了目的 IP，才调用 `ip_route_me_harder()` 重新查路由；
+> - 最后进入 `ip_output()` 触发 `NF_INET_POST_ROUTING`（`POSTROUTING` 链）。
+
+1. **路由查找与 IP 头构建（TCP：`__ip_queue_xmit()`）**：
+   - 优先复用 Socket 缓存的路由（`sk_dst_check()`），失效则调 `ip_route_output_ports()` 查询 **FIB（Forwarding Information Base，转发信息库）**。
+   - 查得出口网卡与源 IP 后，**立即**在 `skb` 前端压入 20 字节 IPv4 头部（版本、TTL、协议号 `6`、源/目的 IP、`DF=1` 等）。
+2. **`ip_local_out()` 与 `NF_INET_LOCAL_OUT`（`OUTPUT` 链）**：
+   - 先调用 `ip_send_check()` 由 **CPU 自行计算 IPv4 头部校验和**（IPv4 头仅 20B，开销极低且后续防火墙/路由可能改写字段）。
+   - 然后依次穿过 iptables 的 `raw` → `mangle` → `nat (OUTPUT)` → `filter` → `security` 表。若发生了 DNAT 改动目的 IP，内核立即重查路由。
+3. **`ip_output()` 与 `NF_INET_POST_ROUTING`（`POSTROUTING` 链）**：
+   - 依次穿过 `mangle` → `nat (POSTROUTING)` 表，常见用途为 **SNAT（源地址转换）/ Masquerade**。
+4. **分片检查（`ip_finish_output()`）**：
+   - **TCP 绝不走 `ip_fragment()`**（TCP 基于 MSS 分段并默认置位 `DF=1`；超 MTU 的大包属于 TSO/GSO 巨型段，交由后续 `validate_xmit_skb()` 或网卡硬件切片）。
+   - **仅超出 MTU 且 `DF=0` 的 UDP / ICMP 大包**才会调用 **`ip_fragment()`** 进行 IP 层分片。
+
+### 阶段四：ARP 邻居状态机、`eth_header()`、TC Egress 与 QDisc
+
+1. **邻居子系统查找（`ip_finish_output2()`）**：
+   - 根据下一跳 IP 查询邻居表（ARP Cache）。Linux 邻居状态机核心流转如下：
+     - **`INCOMPLETE`**：表项刚创建，正在广播发送 ARP Request 并暂存待发包。
+     - **`REACHABLE`**：确认可达（有效期内直接命中发送）。
+     - **`STALE`**：已过期但未确认失效；有新包发送时先照常发出并切入 **`DELAY`** 状态。
+     - **`DELAY`**：等待上层（如 TCP ACK）确认可达；若超时未确认则进入 **`PROBE`** 状态主动单播探测。
+     - **`FAILED`**：多次重试无应答，丢弃挂起报文并向源返回主机不可达。
+2. **封装 14B 以太网头（`eth_header()`）**：
+   - 由内核通用以太网层调用 `skb_push(skb, ETH_HLEN)` 压入目的 MAC、源 MAC 和 `EtherType`（IPv4 为 `0x0800`，IPv6 为 `0x86DD`）。
+3. **TC Egress 与 QDisc 严格顺序（`__dev_queue_xmit()`）**：
+   - **先执行 TC Egress Hook（`sch_handle_egress()`）**：挂载于此的 eBPF 程序（如 Cilium）可在报文入队前拦截、改写或直接重定向。
+   - **再进入 QDisc（Queueing Discipline，排队规则）**：如 `pfifo_fast`、`fq_codel`、`htb`，负责流量整形、优先级调度、限速和公平队列（FQ）。
+
+### 阶段五：软件 GSO 切片、DMA 发包与双阶段释放
+
+1. **`validate_xmit_skb()`（软件 GSO 发生地）**：
+   - 报文从 QDisc 出队、准备交给驱动 `ndo_start_xmit()` **之前**，内核会检查目标网卡硬件能力。
+   - **如果网卡不支持 TSO**，内核就在这里调用 **GSO（Generic Segmentation Offload，通用分段卸载——纯软件延迟分段）**，由 CPU 把巨型 `skb` 切成多个 MTU 大小的小包再依次送入驱动。
+2. **调用驱动 `ndo_start_xmit()`**：
+   - 将 `skb` 线性区及 `frags[]` 页面通过 `dma_map_single()` / `dma_map_page()` 映射为网卡可读的 **DMA（Direct Memory Access，直接内存访问）** 地址。
+   - 写入 **Tx Ring Buffer（发送环形缓冲区）** 描述符，并写寄存器（Doorbell，“敲门”）通知网卡取包。
+3. **网卡硬件发送与帧边界补充**：
+   - 网卡通过 DMA 读取数据，在硬件层完成 L4 校验和（若标记为 `CHECKSUM_PARTIAL`），并**自动计算追加 4B FCS（CRC-32 帧校验序列）及前置 7B Preamble + 1B SFD**，随后调制为光电信号发出。
+4. **Tx 完成与 TCP ACK 双阶段释放（核心修正）**：
+   - **第一阶段（Tx 完成中断 / NAPI 清理）**：驱动解除 DMA 映射，优先调用 **`napi_consume_skb()`**（或非 NAPI 上下文下 `dev_consume_skb_any()`）释放发送出去的**克隆 `skb`**。此时底层数据页因仍被 `tcp_rtx_queue` 中的**原始 `skb`** 引用（`dataref` 从 2 降为 1），**并不会被释放**！
+   - **第二阶段（收到对端 ACK）**：直到收到对端确认该段序列号的 TCP ACK 后，内核在 **`tcp_clean_rtx_queue()`** 中移除并释放重传队列里的**原始 `skb`**，此时 `dataref` 归 0，数据页才真正释放回内存！
 
 ---
 
-### 阶段五：驱动与物理网卡发送 (Driver & Hardware)
+## 三、硬件卸载（Offload）与软件机制纠错
 
-1. **调用驱动发送函数 (`ndo_start_xmit`)：**
-
-* QDisc 调度器吐出数据包，调用网卡驱动注册的发送回调函数 `ndo_start_xmit()`（如 `ixgbe_xmit_frame`）。
-
-1. **DMA 内存映射 (`dma_map_single`)：**
-
-* 网卡硬件无法直接理解 CPU 的虚拟内存地址。
-* 驱动程序将 `skb->data` 所在的**虚拟内存地址转换为网卡可以直接访问的 DMA 物理内存地址**。
-
-1. **写入 Tx Ring Buffer 与敲响门铃：**
-
-* 驱动将这个 DMA 物理地址和数据长度填入网卡的 **Tx Ring Buffer（发送环形缓冲区）** 的描述符中。
-* **Doorbell（敲门指令）：** 驱动写一次网卡的物理寄存器（Register Write），通知网卡：“Tx Ring 中有新数据包到了，赶紧来拿！”
-
-1. **网卡 DMA 搬运与物理发送：**
-
-* 网卡（NIC）收到通知，通过 **DMA 控制器** 直接读取 主机内存中的 `skb` 数据包 内容。
-* 网卡内部芯片加上前导码（Preamble）、FCS 帧校验序列，将数据转化为**光电信号**发往网线。
-
-1. **发送完成中断与 `skb` 销毁 (Tx Completion Interrupt)：**
-
-* 网卡发包完成后，向 CPU 发送一个 **Tx 完成硬件中断**。
-* 驱动响应中断，解除 DMA 内存映射。
-* 调用 `dev_kfree_skb_any()` 将已经成功发送完毕的 `skb` 引用计数清零，归还内存至 Slab 缓存池。**至此，`skb` 的生命周期完美终结！**
-
----
-
-## 3. 出站过程中的核心硬件加速技术 (Offloading)
-
-在现代高性能网络中，为了避免内核频繁切片和计算校验和消耗 CPU，很多阶段都被下沉到网卡硬件完成：
-
-* **TSO (TCP Segmentation Offload)：** TCP 可以直接把高达 64KB 的巨型数据包一路传到网卡，由网卡物理芯片将其切分成 1500 字节的 MTU 报文。
-* **Tx Checksum Offload：** L3 的 IP Checksum 和 L4 的 TCP/UDP Checksum 计算完全交给网卡硬件，内核只需填 0。
-* **GSO (Generic Segmentation Offload)：** 如果网卡不支持 TSO，Linux 会延迟切片时机，直到进入驱动最后一刻才用 CPU 批量切片，尽量减少前面协议栈的处理次数。
-
----
-
-## 4. 入站 (Ingress) vs 出站 (Egress) 核心对比总结
-
-| 维度 | **收包 (Ingress)** | **发包 (Egress)** |
+| 技术 | 属于硬件还是软件 | 精确工作机制 |
 | --- | --- | --- |
-| **驱动力** | 外部网络电信号/硬件中断驱动 | 本地应用层系统调用（`write`/`send`）驱动 |
-| **内存分配** | 在驱动极早期由内核/NAPI 分配 `skb` | 在系统调用入口由应用层请求内核分配 `skb` |
-| **Netfilter 顺序** | `PREROUTING` $\rightarrow$ `INPUT` | `OUTPUT` $\rightarrow$ `POSTROUTING` |
-| **流量控制** | TC Ingress / XDP（早期丢包） | QDisc / TC Egress（排队、整形、限速） |
-| **销毁时机** | 用户态 `read` 拷贝完数据后释放 `skb` | 网卡发送完成触发 Tx 中断后释放 `skb` |
+| **TSO**（TCP Segmentation Offload） | **网卡硬件** | TCP 构造最大 64KB 巨型段穿透协议栈，由**网卡 MAC 芯片**在发送时切分为 MTU 大小并生成独立 TCP/IP 头 |
+| **GSO**（Generic Segmentation Offload） | **纯内核软件（CPU）** | 网卡不支持 TSO 时的软件兜底。**同样延迟到 `validate_xmit_skb()` 最后一刻才由 CPU 切片**，让大包只走一遍路由/Netfilter/QDisc |
+| **L4 Checksum Offload**（`CHECKSUM_PARTIAL`） | **软硬件协同** | **内核绝不是填 `0`**！内核会预先计算好 **TCP/UDP 伪首部（源/目 IP、协议号、长度）的校验和**填入字段，再由网卡硬件补算完整首部与载荷的校验和 |
+| **IPv4 头校验和** | **内核软件（CPU）** | 在 `ip_local_out()` 调用 `ip_send_check()` 由内核自行计算（IPv4 头仅 20B，且 IPv6 已彻底取消网络层校验和） |
 
-现在，从**应用层调用 -> 内核协议栈加工 -> 网卡 DMA 出站**，以及**网卡入站 -> 协议栈解包 -> 写入 Socket -> 应用层读取**，加上 **eBPF (XDP/TC/kprobe) 挂载点** 以及 **`skb` 的生命周期**，你已经完整掌握了 Linux 内核网络的底层底层运行图景！
+---
+
+## 四、发包反压（Backpressure）机制
+
+当应用程序发包速度远超网卡物理发送能力时，Linux 通过三层反压机制防止内存耗尽：
+
+1. **Socket 发送缓冲区限制（`sk_sndbuf`）**：若写队列占用达到 `sk_sndbuf`（受 `net.core.wmem_max` 与 `net.ipv4.tcp_wmem` 限制），阻塞式 Socket 会挂起进程等待，非阻塞 Socket 立即返回 **`EAGAIN` / `EWOULDBLOCK`**。
+2. **QDisc 队列拥塞与丢包**：如 `fq_codel` / `pfifo` 队列满时，会返回 `NET_XMIT_DROP` 或触发早期的拥塞丢弃/ECN 标记，抑制发送端 TCP 窗口。
+3. **Tx Ring 满队列流控（`netif_stop_queue()` & `NET_TX_SOFTIRQ`）**：
+   - 当驱动发现 Tx Ring 空位不足时，调用 **`netif_stop_queue()`** 暂停该 Tx 队列，停止从 QDisc 继续拉包。
+   - 当网卡完成一批发送、Tx 完成中断清理出足够空位后，驱动调用 **`netif_wake_queue()`** 重新唤醒队列，并触发 **`NET_TX_SOFTIRQ`** 软中断（`net_tx_action()`），继续调度 QDisc 中积压的数据包发送。
+
+---
+
+## 五、入站（Ingress）vs 出站（Egress）核心对比
+
+| 维度 | 收包（Ingress） | 发包（Egress） |
+| --- | --- | --- |
+| **驱动力** | 外部网络信号 + 硬件中断驱动 | 用户态系统调用主动驱动 |
+| **内存分配** | 驱动预分配裸页挂 Rx Ring，DMA 后 `poll()` 建 `skb` | TCP 用 `sk_stream_alloc_skb`；UDP 用 `sock_alloc_send_skb` |
+| **Netfilter 顺序** | `PREROUTING` → `INPUT`（或 `ip_forward` → `FORWARD` → `POSTROUTING`） | `OUTPUT`（IP 头构建与校验后）→ `POSTROUTING` |
+| **流量控制顺序** | XDP（无 `skb`）→ TC Ingress | **TC Egress** → **QDisc** → `validate_xmit_skb`（GSO） |
+| **`skb` 最终释放** | UDP 读后即放；TCP 整段字节读完调 `sk_eat_skb()` | **双阶段**：Tx 完成释克隆 `skb`；收到 ACK 后 `tcp_clean_rtx_queue()` 释原 `skb` |
+
+---
+
+## 六、Linux 内核出站（Egress）发包全链路时序图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as 用户态应用
+    participant L4 as 传输层(TCP/UDP)
+    participant RTX as tcp_rtx_queue
+    participant L3 as 网络层(IPv4)
+    participant NF as Netfilter
+    participant L2 as 邻居/eth_header/TC/QDisc
+    participant Drv as 驱动(validate/ndo_start_xmit)
+    participant NIC as 网卡硬件(NIC)
+
+    App->>L4: write()/send() 系统调用(copy_from_user)
+    alt TCP 路径
+        Note over L4: sk_stream_alloc_skb() + sk_page_frag 入写队列
+        L4->>RTX: 原 skb 留重传队列(dataref=1)
+        L4->>L3: skb_clone() 克隆副本(dataref=2),填 TCP 头进 __ip_queue_xmit()
+        Note over L3: 查路由(FIB)后立即构建 IPv4 头部
+    else UDP 路径
+        Note over L4: sock_alloc_send_skb(),先查路由再 ip_make_skb()(超MTU且DF=0分片)
+        L4->>L3: udp_send_skb() 填 UDP 头后直接调 ip_local_out()
+    end
+    Note over L3: ip_local_out() 由内核计算 IPv4 头部校验和
+    L3->>NF: 触发 NF_INET_LOCAL_OUT (OUTPUT 链,若 DNAT 则重查路由)
+    NF-->>L3: 放行
+    L3->>NF: ip_output() 触发 NF_INET_POST_ROUTING (SNAT/Masquerade)
+    NF-->>L3: 放行并进入 ip_finish_output()
+    L3->>L2: 查 ARP 邻居状态机,eth_header() 压入 14B 以太网头
+    Note over L2: 先过 TC Egress (sch_handle_egress),再入 QDisc 队列排队
+    L2->>Drv: 出队进 validate_xmit_skb()(无 TSO 则 CPU 软件 GSO 切片)
+    Note over Drv: CHECKSUM_PARTIAL 预填伪首部校验和
+    Note over Drv: ndo_start_xmit() DMA 映射,填 Tx Ring(满则 netif_stop_queue)
+    Drv->>NIC: 敲 Doorbell 寄存器通知网卡
+    Note over NIC: DMA 读包,硬件补算 L4 校验和,追加 4B FCS 与 8B Preamble/SFD
+    NIC-->>Drv: 发送完成触发 Tx 中断/NAPI 清理
+    Note over Drv: 阶段 1: napi_consume_skb() 释放克隆 skb(dataref 降为 1)
+    Note over Drv: 若队列曾满则 netif_wake_queue() + NET_TX_SOFTIRQ
+    NIC-->>L4: 后续收到对端 TCP ACK
+    L4->>RTX: tcp_clean_rtx_queue() 移除并释放原 skb(dataref 归 0)
+```

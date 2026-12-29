@@ -1,394 +1,346 @@
-# Telnet 与 SSH
+# Telnet 与 SSH（含密码学基础、CA 证书与 SSL/TLS/HTTPS 详解）
 
-## 如何远程登录一台网络设备，本地登录需要什么？
-
-一个网络设备的登录行为我们称之为 login，登录分成两种：**本地网管**，**远程网管**。
+> **文件名说明**：本文件保留历史文件名 `Telent-SSH.md` 以免破坏外部链接，协议正确拼写为 **Telnet**。
 
 ---
 
-### 本地网管 login
+## 一、网络设备的本地登录与远程登录
 
-将笔记本和网络设备的 Console 口，通过一根控制台线缆 console 线连接。
+管理一台路由器、交换机或 Linux 服务器，登录行为称为 **Login**，通常分为**本地登录**和**远程登录**两种。
 
-所有的网络智能设备都具有 Console 口 RJ45 接口。DB9 接口。USB。
+### 1. 本地登录（Console 口）
 
-通过 SecureCRT 软件登录路由器，Xshell 登录 Linux 服务器，通过 console 口 login 默认不启用认证，适合设备初始化配置。
+通过一根 **Console（控制台）线缆**（常见接口为 RJ45、DB9 或 USB 转串口）将笔记本与网络设备的 Console 口直连，再使用 SecureCRT、Xshell、PuTTY 等终端软件接入。出厂初始化时 Console 口通常无需网络连通性，适合设备初次开局配置或网络故障抢修。
 
----
+### 2. 远程登录与 Telnet
 
-### 远程网管 login
+**Telnet** 是一种古老的应用层终端仿真协议，基于 **TCP（Transmission Control Protocol，传输控制协议）23 端口**，通过网络提供双向的命令行字符交互。
 
-**Telnet** 终端仿真协议：是一款应用层协议，基于 TCP，端口是 23。
+远程登录的前提是：
 
-用于互联网及局域网中，使用虚拟终端的形式，提供双向、以文字字符串为主的命令行接口交互功能。
+- 网管 PC 与被管设备之间**网络连通**（可通过 `ping` 验证）；
+- 设备开启了 **VTY（Virtual Teletype Terminal，虚拟终端，例如 `0 4` 共 5 个并发远程会话）** 与登录认证（本地账号密码或 **AAA（Authentication, Authorization, Accounting，认证、授权与计费）** 服务器，如 RADIUS / TACACS+ / Cisco ISE）；
+- **注意配置持久化**：网络设备当前生效的配置保存在内存（RAM / Running-config）中，修改后**必须手动保存到 NVRAM / Flash**（如 Cisco 执行 `write memory`，华为执行 `save`），否则断电重启后全部丢失！
+- **权限分级对比（常见混淆澄清）**：
+  - **Cisco IOS**：权限分为 **0–15 级**（`1` 为普通查看级，`15` 为最高特权级，可通过命令授权实现类似 RBAC 的角色隔离，如网络组与存储组各自管理对应命令）。
+  - **华为 VRP**：经典用户级别为 **0–3 级**（`0` 参观、`1` 监控、`2` 配置、`3` 管理），启用精细分级模式后同样可扩展为 **0–15 级**。
 
-是互联网远程登录服务的标准协议和主要方式，常用于服务器的远程控制，可供用户在本地主机运行远程主机上的工作。
+### 3. Telnet 的致命缺陷：明文传输与 MITM 攻击
 
-让一台网络设备可以基于网络通过 PC 去远程登录，能远程登录的前提是网络连通性必须要好，网管 PC 和被网管设备 router switch 是联通的，可以用 ping 检测。
+**Telnet 没有任何加密保护**，敲入的用户名、密码和每一条命令都以**明文**在网络上裸奔。攻击者只要实施 **MITM（Man-in-the-Middle，中间人攻击，例如通过 ARP 欺骗劫持流量）**，就能偷窥甚至篡改所有指令。
 
-能 ping 通网络设备的哪个口，就可以用哪个口登录，网络设备开启 Telnet，开启认证。线下密钥认证。
+> **安全铁律**：**Telnet 早已被淘汰，严禁用于生产环境的远程登录**（现代最多仅用 `telnet <IP> <端口>` 临时探测 TCP 端口是否可达，更推荐 `nc -zv`）。
 
-Interface 数据接口连接网络的。
+#### Telnet 明文 MITM 攻击时序图
 
-LAN 接口一般是网管接口（华为 User Interface）Console VTY 虚拟终端接口5个 0-4，用于远程登录口。
+```mermaid
+sequenceDiagram
+    autonumber
+    participant PC as 网管 PC (Telnet 客户端)
+    participant Attacker as 攻击者 (中间人主机)
+    participant Router as 路由器 (TCP 23)
 
-用户名密码认证，要求登录者出示 username+password，网络设备本地用户名密码保存，本地认证数据库里 RAM，方便不同人操作网络设备。
+    Note over PC,Router: 攻击者通过 ARP 欺骗或路由劫持置身通信路径中间
+    PC->>Attacker: 明文请求登录 (TCP 23)
+    Attacker->>Router: 原样转发登录请求
+    Router-->>Attacker: 返回提示 "Username:"
+    Attacker-->>PC: 原样转发 "Username:"
 
-AAA 内网设置一台 AAA 服务器 ACS ISE（用户名密码），还有一种本地 AAA 认证。
+    PC->>Attacker: 发送明文用户名 "admin"
+    Note over Attacker: 直接记录账号 admin
+    Attacker->>Router: 转发 "admin"
 
-权限 0-15，console 口登录权限是 15，telnet 是 0 级权限。可以给不同的用户划分不同级别的权限，间接实现了 RBAC 基于角色的访问控制，FCoE 存储连接，A 组负责网络，B 组负责存储。
+    Router-->>Attacker: 返回提示 "Password:"
+    Attacker-->>PC: 转发 "Password:"
 
-**Telnet 的问题**是，在网络传输往返数据的时候都是明文，没有加密，只要黑客做一个中间人攻击，PC --- 黑客 --- R，
-
-PC 的流量先到达黑客主机，黑客主机再帮你转发到路由器 R，R 回包给黑客，黑客再把流量转发给 PC，PC 将黑客当成了 R，R 将黑客当成了 PC，用户名密码被黑客轻松拿到。
-
-登录密码都保护不了，你还能保护什么呢。
-
-当用 Telnet 登录远程设备的时候，远程登录是一个明文的行为。在敲命令的时候，每一个命令字符都是通过明文的形式进行传递的。
-
-这个时候只要在网管 PC 和被网管路由器之间，如果有黑客存在。做一个中间人攻击，他只要能截获你的远程网管流量，这个时候他就能知道你敲的命令是哪些。
-
-你敲的命令内容里面有用户名和密码，一些比较隐私的参数的时候，这就代表黑客破解了你的密码，因此是非常不安全的。
-
-- Client：网管 PC
-- Server：被登录的网络设备
-
-Server：登录认证，通过启用 VTY 接口，Client 向通过 VTY 接口发起登录请求。
-
-在 Client 和 Server 之间建立一个网管会话，通过这个网管会话就可以进行远程操作了。
-
----
-
-## SSH
-
-**SSH** (Secure Shell，安全外壳协议) 一项计算机上的安全协议，也是应用层协议，基于 TCP，端口号 22。
-
-通过对发送的数据加密来解决中间人攻击直接查看数据，可在不安全的网络中为网络服务提供安全的传输环境。
-
-SSH 最常见的用途是远程登录系统，人们通常利用 SSH 来传输命令行界面和远程执行命令。
-
-斯诺登，棱镜门，爆出美国国家安全局已经开始破解 SSH 的通信消息了，暴力和字典攻击，破解的是加密密钥。
-
-不是登录密码，登录密码3次不成功就断开连接了。
+    PC->>Attacker: 发送明文密码 "Secret123!"
+    Note over Attacker: 直接窃取密码 Secret123! (甚至可篡改后续命令)
+    Attacker->>Router: 转发 "Secret123!"
+    Router-->>Attacker: 登录成功，返回命令提示符
+    Attacker-->>PC: 转发提示符 (双方毫无察觉)
+```
 
 ---
 
-### 对称加密
+## 二、密码学三剑客：现代安全通信的基石
 
-**对称加密** DES AES，双方用的密钥是一样的。加密者用密钥连同数据按照一定算法进行加密，解密者利用相同密钥对数据进行解密。
+在理解 SSH 与 TLS 之前，必须先厘清密码学的三类核心工具。
 
-凯撒密码，字母移位，字母替换。
+| 类别 | 代表算法 | 密钥特点 | 核心作用 | 优缺点 |
+|------|----------|----------|----------|--------|
+| **对称加密** | **AES-GCM**、**ChaCha20-Poly1305**（*DES 仅 56 位密钥，已彻底淘汰*） | 加密与解密使用**同一把密钥** | 高速加密大量业务数据 | **优点**：速度极快、密文紧凑。<br>**缺点**：密钥分发与管理困难（团队人员变动需重新分发） |
+| **非对称加密 / 数字签名** | **RSA**、**ECDH / ECDSA**、**Ed25519** | **一对密钥**：公钥（公开）+ 私钥（严格保密） | 身份认证、数字签名、密钥协商 | **优点**：无需事先共享秘密。<br>**缺点**：计算开销大，不适合直接加密大流量 |
+| **哈希（摘要）与 MAC** | **SHA-256**、**SHA-384**、**HMAC** | 单向不可逆，无密钥（HMAC 带共享密钥） | 数据完整性校验、防篡改 | 计算极快，输入改动 1 bit 输出雪崩变化 |
 
-优点：
+### 关键概念纠偏
 
-1. 加密效率非常高
-2. 加密的数据非常紧凑
-3. 几乎所有应用都支持
-
-缺点：
-
-对称加密的密钥管理是一个问题，团队每走一个人都要更新密钥，每新来一个人都要同步一个密钥，需要经常换密钥成本高昂。
+1. **私钥并非“自己都不能看”**：私钥文件所有者完全可以管理或查看自己的私钥，但必须在操作系统中严格限制权限（Linux 下 SSH 私钥通常设为 **`600`**，即仅属主可读写），**核心原则是绝不泄露给任何第三方或上传至代码仓库**。
+2. **AEAD（Authenticated Encryption with Associated Data，带关联数据的认证加密）**：现代协议（TLS 1.3、SSH）推荐 `AES-GCM` 或 `ChaCha20-Poly1305`，它们把**加密（保密性）**和**认证标签（防篡改完整性）**融为一体，远优于老旧的 `CBC + HMAC`。
+3. **数字签名的准确表述**：数字签名不是对整份大文件做加密，而是**先对消息计算哈希摘要，再用私钥对该摘要生成签名**。此外，“私钥加密、公钥解密”这种通俗说法**只勉强适用于教科书式 RSA**，**不适用于 ECC / ECDSA / Ed25519** 等现代算法。更严谨的通用模型是：
+   - **签名**：`signature = Sign(private_key, hash(data))`
+   - **验签**：`Verify(public_key, hash(data), signature) → true / false`
 
 ---
 
-### ssh 和 sshd
+## 三、SSH 安全外壳协议
 
-- **sshd**：openssh-server 的服务端。
-- **ssh**：openssh-server 的客户端。
+**SSH（Secure Shell，安全外壳协议）** 是运行在 **TCP 22 端口**之上的应用层安全协议，通过加密通道彻底取代明文 Telnet，广泛用于远程登录、文件传输（`scp`、`sftp`、`rsync`）与端口转发隧道。
 
-服务端配置文件：/etc/ssh/sshd_config
+> **关于“暴力破解 SSH”的纠偏**：
+> 现代 SSH 通信使用的会话密钥（如 AES-256、ChaCha20）在现有算力下**绝对不可能通过暴力破解还原**。所谓“破解 SSH”或历史传闻中的攻击，通常针对的是**弱口令猜测、私钥泄露、旧版弱算法或配置不当**，而非强会话密钥本身。同时，OpenSSH 服务端限制单次连接密码尝试次数的参数 **`MaxAuthTries` 默认值是 `6`**（而非 3 次）。
 
-默认系统的密钥对位置：/etc/ssh/
+### 1. SSH 三层架构
 
-客户端连接服务端 ssh 连接：
+1. **传输层（SSH-TRANS）**：负责版本协商、算法协商、**ECDH（Elliptic Curve Diffie-Hellman，椭圆曲线迪菲-赫尔曼）** 密钥交换、服务器主机密钥验证与加密隧道建立。
+2. **用户认证层（SSH-USERAUTH）**：在已加密的隧道内验证客户端用户身份（支持密码认证、公钥免密认证等）。
+3. **连接层（SSH-CONNECT）**：在一条加密连接上多路复用多个逻辑通道（Channel），同时承载交互式 Shell、SFTP 文件传输、端口转发等。
+
+### 2. `ssh` 与 `sshd` 组件
+
+- **`sshd`**：隶属于 **`openssh-server`** 软件包，是服务端守护进程（配置文件位于 `/etc/ssh/sshd_config`，主机密钥对位于 `/etc/ssh/ssh_host_*`）。
+- **`ssh`**：隶属于 **`openssh-client`** 软件包，是客户端连接工具（*注意：它属于 client 包，而非 server 包*）。
+
+基本连接命令：
 
 ```bash
-ssh [-p] 服务端用户名@服务端ip
+ssh [-p 端口] <USER>@<SERVER_IP>
 ```
 
--p 指定端口，默认监听端口 22，可不加。
+> **TOFU 与 `known_hosts`（防中间人攻击）**：
+> 首次连接某台新服务器时，客户端会弹出提示询问是否信任对方的主机公钥指纹。输入 `yes` 后，公钥会被记录到本机 `~/.ssh/known_hosts` 文件中。这种机制称为 **TOFU（Trust On First Use，首次使用即信任）**。如果以后该 IP 对应的主机公钥突然变更，SSH 会发出醒目的 `REMOTE HOST IDENTIFICATION HAS CHANGED` 红色警告，提示可能遭遇了 MITM 攻击（或服务器重装系统）。
 
-先决条件：
+### 3. SSH 密钥交换（ECDH）与公钥免密认证原理
 
-- 服务端有连接的用户
-- 服务端开启了 sshd 服务，默认监听端口 22
-- 客户端有个 ssh 客户端工具
-- 假如第一次连接会得到一个提示，大致的意思是，要不要信任 ssh 服务端的公钥。信任输入 yes。
-- 此时，客户端会把服务端的公钥存放在当前用户家目录下的 .ssh/known_hosts 文件中，一行一个主机。（放的是服务端系统的公钥 /etc/ssh/*.pub）
+很多人误以为“SSH 免密登录就是把私钥发给服务器”——**大错特错！** 私钥永远不离开你的本机。真实流程是**挑战-签名（Challenge-Response）**：
 
----
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as SSH 客户端 (持有私钥 id_ed25519)
+    participant S as SSH 服务端 (authorized_keys 存有公钥)
 
-### SSH 免密登录
+    Note over C,S: 第一阶段：TCP 三次握手 + 传输层密钥交换
+    C->>S: TCP 22 三次握手 + 协议版本与算法协商
+    C->>S: ECDH 临时公钥 (ClientPub)
+    S-->>C: 服务端临时公钥 (ServerPub) + 主机公钥 (HostKey) + 握手哈希签名
+    Note over C,S: 双方各自独立算出相同的对称会话密钥 (不经过网络传输)
+    Note over C: 客户端对照 ~/.ssh/known_hosts 校验主机公钥 (TOFU 防 MITM)
+    Note over C,S: 后续所有交互进入 AEAD 对称加密隧道
 
-以公钥的认证方式登录到远程服务器（ssh 服务端）。
+    Note over C,S: 第二阶段：公钥免密认证 (挑战-签名，私钥绝不出本机)
+    C->>S: 请求使用 user 账号 + 客户端公钥登录
+    Note over S: 查找 ~/.ssh/authorized_keys，确认该公钥被允许登录
+    S-->>C: 生成一次性随机挑战数据 (Challenge / 会话哈希) 并发送
+    Note over C: 客户端使用本地私钥对 (会话 ID + 认证请求信息) 计算数字签名
+    C->>S: 提交数字签名 (Signature)
+    Note over S: 用 authorized_keys 中保存的公钥验证签名是否有效
+    S-->>C: 验签通过！SSH 登录成功，分配 PTY 终端
+```
 
-首先使用 ssh-keygen [-t dsa | ecdsa | ed25519 | rsa | rsa1] (各种生成密钥的算法，可以不填默认就是 rsa) 在客户端为当前的用户创建密钥对：
+### 4. SSH 免密登录实操（已脱敏）
+
+**第一步：在本地客户端生成密钥对**
+
+- ⚠️ **算法说明**：`dsa` 和 `rsa1` 均已被废弃禁用；**OpenSSH 9.5+ 及现代 Linux 发行版推荐使用 `ed25519`**（密钥更短、运算更快、安全性更强）。
+
+```bash
+ssh-keygen -t ed25519 -C "my-laptop"
+```
+
+（若使用兼容老系统的 RSA，示例输出如下，路径已脱敏：）
 
 ```text
-$ ssh-keygen -t rsa -C "ssh server"
+$ ssh-keygen -t rsa -b 3072 -C "ssh server"
 Generating public/private rsa key pair.
-Enter file in which to save the key (/c/Users/muyao/.ssh/id_rsa):
+Enter file in which to save the key (/c/Users/<USER>/.ssh/id_rsa):
 Enter passphrase (empty for no passphrase):
 Enter same passphrase again:
-Your identification has been saved in /c/Users/muyao/.ssh/id_rsa
-Your public key has been saved in /c/Users/muyao/.ssh/id_rsa.pub
+Your identification has been saved in /c/Users/<USER>/.ssh/id_rsa
+Your public key has been saved in /c/Users/<USER>/.ssh/id_rsa.pub
 The key fingerprint is:
-SHA256:E3xxEPBiWkW4TBkZQuydZBUwjoHw+6oeoWMb0uEfcso ssh server
-The key's randomart image is:
-+---[RSA 3072]----+
-|  .. ++ *@O+.    |
-|   .. .*B+ o     |
-|    ...*Boo      |
-|     ..+=+       |
-|  o . . S        |
-| + o .   .       |
-|+o= o .          |
-|ooo* o           |
-| oE.o            |
-+----[SHA256]-----+
+SHA256:<REDACTED_FINGERPRINT> ssh server
 ```
 
-客户端执行 ssh-keygen，此时当前用户的家目录的 .ssh 目录下就会有密钥对：
+执行后，本地 `~/.ssh/` 目录下会生成：
+- 私钥：`id_ed25519`（或 `id_rsa`）—— 权限设为 `600`，严禁外泄；
+- 公钥：`id_ed25519.pub`（或 `id_rsa.pub`）—— 可以安全地分发给目标服务器。
 
-- id_rsa 私钥
-- id_rsa.pub 公钥
-
-公钥用于非密码认证方式时，传送给对方，作为信任的凭证。私钥会保存到本地。
-
-客户端需要发送自己的公钥给服务端，可以使用 ssh-copy-id 命令将客户端的公钥发给服务端 sshd，服务端接收后会保存在用户家目录中的 .ssh/authorized_keys 文件中：
+**第二步：将客户端公钥上传至目标服务器**
 
 ```text
-$ ssh-copy-id gengqianyu@172.19.245.192
-/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: "/c/Users/muyao/.ssh/id_rsa.pub"
-The authenticity of host '172.19.245.192 (172.19.245.192)' can't be established.
-RSA key fingerprint is SHA256:f8KtLUCY3/NKReE3/zFTJMZzIVNIKFmjsvIBTV2b6DQ.
-This key is not known by any other names
+$ ssh-copy-id <USER>@<SERVER_IP>
+/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: "/c/Users/<USER>/.ssh/id_ed25519.pub"
+The authenticity of host '<SERVER_IP> (<SERVER_IP>)' can't be established.
+ED25519 key fingerprint is SHA256:<REDACTED_HOST_FINGERPRINT>.
 Are you sure you want to continue connecting (yes/no/[fingerprint])? yes
-/usr/bin/ssh-copy-id: INFO: attempting to log in with the new key(s), to filter out any that are already installed
-/usr/bin/ssh-copy-id: INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys
-gengqianyu@172.19.245.192's password:
+<USER>@<SERVER_IP>'s password:
 
 Number of key(s) added: 1
-
-Now try logging into the machine, with:   "ssh 'gengqianyu@172.19.245.192'"
-and check to make sure that only the key(s) you wanted were added.
 ```
 
-然后可以 ssh root@服务端ip 可以直接免密登录：
+该命令会把你的公钥追加到目标服务器上 **`<USER>` 对应家目录的 `~/.ssh/authorized_keys`** 文件中。
 
-```text
-$ ssh gengqianyu@172.19.245.192
-Welcome to Ubuntu 20.04.3 LTS (GNU/Linux 5.10.16.3-microsoft-standard-WSL2 x86_64)
+**第三步：免密登录验证**
 
- * Documentation:  https://help.ubuntu.com
- * Management:     https://landscape.canonical.com
- * Support:        https://ubuntu.com/advantage
+⚠️ **注意用户对应关系**：你把公钥装给了 `<USER>`，就只能免密登录 **`<USER>`**，而**不是**自动免密登录 `root`！
 
-System information as of Sat Nov  6 11:15:38 CST 2021
-
-System load:  0.0                Processes:             10
-Usage of /:   0.5% of 250.98GB   Users logged in:       0
-Memory usage: 3%                 IPv4 address for eth0: 172.19.245.192
-Swap usage:   0%
-
-
-0 updates can be applied immediately.
-
-
-Last login: Sat Nov  6 10:53:51 2021 from 172.19.240.1
+```bash
+ssh <USER>@<SERVER_IP>
 ```
 
----
-
-### 注意一个错误
-
-检查你的 ssh-copy-id 命令是否在本地登录主机账号权限下执行的，还是在 ssh 远程登录的账号下执行的此命令，应该是在本机主机下登录的账号下执行，如果是 ssh 远程登录进服务器的账号执行此命令会报以下错误：
+**常见报错排查：`ERROR: No identities found`**
 
 ```text
 /usr/bin/ssh-copy-id: ERROR: No identities found
 ```
 
----
+该报错的**根本原因**是：当前执行命令的本机用户 `~/.ssh/` 目录下**找不到任何可用的默认私钥/公钥文件**（例如从未运行过 `ssh-keygen`，或者不小心登录到远端服务器上执行了 `ssh-copy-id`）。解决方式：回到持有密钥的本地终端执行，或使用 `ssh-copy-id -i /path/to/key.pub <USER>@<SERVER_IP>` 显式指定公钥路径。
 
-### 向服务器拷贝文件夹
+### 5. 文件拷贝与 SSH 隧道 / 跳板机
+
+拷贝文件夹到服务器：
 
 ```bash
-scp -r Code/cloud/deployment/nginx gengqianyu@10.211.55.19:/home/gengqianyu/deployment
+scp -r Code/cloud/deployment/nginx <USER>@<SERVER_IP>:/home/<USER>/deployment
 ```
 
----
+SSH 还内置了极其强大的**加密端口转发（隧道）与跳板机**能力：
 
-## 非对称加密算法
+| 参数 | 名称 | 命令示例 | 典型用途 |
+|------|------|----------|----------|
+| **`-L`** | 本地端口转发 | `ssh -L 3307:127.0.0.1:3306 <USER>@<SERVER_IP>` | 把远端内网数据库端口映射到本机 `3307` 安全访问 |
+| **`-R`** | 远程端口转发 | `ssh -R 8080:127.0.0.1:3000 <USER>@<SERVER_IP>` | 让公网跳板机把 `8080` 流量反向转回本机 `3000` |
+| **`-D`** | 动态端口转发 | `ssh -D 1080 <USER>@<SERVER_IP>` | 在本机开启 SOCKS5 加密代理端口 |
+| **`-J`** | ProxyJump 跳板机 | `ssh -J <USER>@<BASTION_IP> <USER>@<INTERNAL_IP>` | 经由堡垒机/跳板机直连内网机器，无需在跳板机存私钥 |
 
-**RSA** **ECC** 需要形成一对密钥，公钥和私钥，这两个密钥是有关联的。
-
-- Public key 可以给任何人
-- Private key 只有我本地有，自己都不能看，其他人更别说了。
-
-当客户端要发送数据给服务器的时候，服务器希望客户端用公钥加密数据，服务器收到以后用私钥解密，这个过程就是公钥加密私钥解密。这个叫非对称加密。
-
-如果服务器拿私钥加密数据，发给客户端，客户端用公钥解密，这种行为不是用来加密的，是用来**签名**的。
-
-因为私钥只有服务端有，服务端要向客户端证明这个数据是我发的，服务端怎么证明呢？
-
-就是拿服务端的私钥来加密数据(形成一个签名)，因为私钥只有服务端有，只要客户端拿公钥能解密数据，就代表数据是服务端这个私钥加密的。
-
-私钥只有服务端有，就代表这个数据是服务端发的，这个叫做**数字签名**。
-
----
-
-### CA 认证过程
-
-1. 服务端生成服务端消息，对消息进行摘要，向 CA 申请数字签名证书。
-2. CA 机构用私钥加密消息摘要生成数字签名，下发给服务器。
-3. 服务端收到数字签名以后，连同消息摘要，一同发送给客户端。
-4. 客户端收到服务端响应后，拿到 CA 数字证书，用本机浏览器/OS 中存放的 CA 机构的公钥解密证书，拿到服务端消息摘要。
-   然后对服务器消息进行摘要，如果解密的摘要和摘要算法算出的摘要一样，验证通过。
-
-优点：不用做密钥托管
-
-缺点：效率低，速度慢，数据加密后会变大。
-
----
-
-## WSL 开启 SSH 服务
+### 6. WSL / Ubuntu 开启 SSH 服务
 
 ```bash
-# 1.编辑配置文件
+# 1. 若尚未安装 openssh-server，先执行安装
+sudo apt-get update && sudo apt-get install -y openssh-server
+
+# 2. 编辑服务端配置（注意：sshd_config 语法是空格分隔，没有等号！）
 sudo vi /etc/ssh/sshd_config
+# Port 22                  # 默认 22 端口，如与宿主机冲突可改其他端口
+# ListenAddress 0.0.0.0    # 指定监听地址，默认监听所有网卡
+# PermitRootLogin no       # 生产环境建议禁止 root 直接密码登录
+# PasswordAuthentication yes # 若临时需密码登录改为 yes；配好免密后建议改回 no
+# MaxAuthTries 6           # 单连接最大认证尝试次数（默认 6）
 
-# 2.如果文件不存在说明尚未安装，则执行安装
-sudo apt-get install openssh-server
-
-# 3.继续修改配置
-# Port = 22                  # 默认是22端口，如果和windows端口冲突或你想换成其他的否则不用动
-# #ListenAddress 0.0.0.0     # 如果需要指定监听的IP则去除最左侧的井号，并配置对应IP，默认即监听PC所有IP
-# PermitRootLogin no          # 如果你需要用 root 直接登录系统则此处改为 yes
-# PasswordAuthentication no   # 将 no 改为 yes 表示使用帐号密码方式登录
-
-# 4.启动ssh服务
-sudo service ssh start
-
-# 5.如果提示sshd: no hostkeys available -- exiting 则需要执行这条指令生成key
+# 3. 若启动提示 sshd: no hostkeys available -- exiting，先生成主机密钥
 sudo dpkg-reconfigure openssh-server
 
-# 6.检查状态
+# 4. 启动并检查服务状态
+sudo service ssh start
 service ssh status
-# * sshd is running  显示此内容则表示启动正常
 ```
 
 ---
 
-## SSL/TLS 握手
+## 四、CA 数字证书体系：如何确认“对方不是假冒的？”
 
-那网络通信怎么办？
+单纯使用非对称加密依然防不住 MITM 攻击——攻击者可以伪造一对自己的公钥发给你。要证明“这把公钥确实属于 `www.example.com`”，就需要引入全球公认的第三方公证机构：**CA（Certificate Authority，证书颁发机构）**。
 
-两种方法结合，还是用对称加密算法加密数据，安全可靠效率高，而对对称加密的密码我们用非对称加密来进行共享。
+### 重大原理纠偏（避开三大常见误区）
 
-PC ------ R1
+1. **误区 1：“证书签名请求 CSR 包含握手时的 `Server Hello` 和随机数 `RN-S`。”**
+   - **真相**：完全错误！服务器证书是运维人员**提前数周/数月离线**向 CA 申请签发的，**CSR（Certificate Signing Request，证书签名请求）** 中只包含域名、组织信息、服务端公钥等静态身份信息，根本不可能包含未来某次实时握手才生成的随机数 `RN-S` 或 `Server Hello`。
+2. **误区 2：“CA 用私钥把整个证书/Server Hello 加密起来，客户端用 CA 公钥解密出明文。”**
+   - **真相**：**X.509 数字证书主体是完全明文编码的**！CA 是先对证书主体信息计算**哈希摘要**，再用 **CA 私钥对该摘要做数字签名**，并将签名附加在证书末尾。
+3. **误区 3：“TLS 证书一定要花大钱购买。”**
+   - **真相**：**Let's Encrypt**、ZeroSSL 等公益机构提供完全**免费**、自动化续期且受全球主流浏览器信任的 **DV（Domain Validation，域名验证型）** 证书。收费的通常是 **OV（组织验证）** 或 **EV（扩展验证）** 及商业保障服务。
 
-1. PC 向 R1 发送一个 **Client Hello** 消息，消息内容包含 TLS 协议版本，支持的加密算法，支持的摘要(hash)算法，随机数 RN-C，Session ID，域名等。
+### CA 离线签发与客户端证书链在线验证时序图
 
-2. R1 收到 Client Hello 消息以后，生成一个 **Server Hello** 消息，连同一个服务器的证书，一起发给客户端 PC；
-   服务器证书是怎么来的呢？
-   是服务端 R1 提前向 CA 机构申请签发的，签发的过程是 R1 服务端，生成一对非对称加密密钥对（私钥+公钥），确定一组加密算法，摘要算法，连同公钥，随机数 RN-S，域名等，
-   并使用以上这些数据生成一个签名消息(csr 证书签名请求)，并对消息进行摘要，一同发给 CA 认证机构。
-   然后 CA 对消息进行签名(拿 CA 自己私钥对 Server Hello 消息进行加密)，形成签名证书，下发给 R1。
-   R1 收到证书后，就可以安装到服务端本地了，
-   等客户端 PC 来访问时，直接将安装的服务器证书连同一个 Server Hello 消息以及摘要一同发给 PC。
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as 网站运维 / 服务端
+    participant CA as 权威 CA 机构 (如 Let's Encrypt)
+    participant Browser as 客户端浏览器 (内置受信任根 CA 公钥)
 
-3. PC 收到证书，用 CA 机构的证书里的公钥(保存在操作系统/浏览器中)对证书进行解密，获得 Server Hello 消息，并验证摘要，提取 CA 证书里的服务器公钥(关键就在这里拿到了服务端公钥)。
-   使用公钥加密 PM-S (预主密码)，并进行摘要，以及编码改变通知发给 R1。
+    Note over Admin,CA: 阶段一：提前离线申请与签发 (与实时用户访问完全无关)
+    Admin->>Admin: 生成服务端密钥对 (PrivKey + PubKey)
+    Admin->>CA: 提交 CSR (包含域名/SAN、PubKey、组织信息，不含私钥和 RN-S)
+    CA->>CA: 验证域名控制权 (如 DNS TXT / HTTP-01 验证)
+    CA->>CA: 对明文 X.509 证书主体计算哈希 H，并用 CA 私钥对 H 生成数字签名
+    CA-->>Admin: 签发终端证书 (Leaf Cert) 与中间证书链 (Intermediate CA)
+    Note over Admin: 部署到 Nginx/服务器，私钥严密保存在本机
 
-4. R1 收到消息以后，使用服务端私钥解密获得 PM-S，验证摘要。再根据 RN-C + RN-S + PM-S 生成对称加密密钥 MS，并使用 MS 对称加密一段消息，连同消息摘要一同发送给 PC。
+    Note over Admin,Browser: 阶段二：客户端实时在线校验证书链
+    Browser->>Admin: 访问 https://example.com
+    Admin-->>Browser: 返回证书链 (Leaf Cert -> Intermediate CA Cert)
+    Browser->>Browser: 1. 对 Leaf 证书明文主体自算哈希 H1
+    Browser->>Browser: 2. 用上级 CA 公钥验签还原 H2，比对 H1 == H2
+    Browser->>Browser: 3. 逐级向上验证至浏览器内置受信任的 Root CA
+    Browser->>Browser: 4. 校验 SAN 域名匹配 + 有效期 + CRL/OCSP 未被吊销
+    Note over Browser: 全部通过，信任 Leaf 证书中的服务端公钥！
+```
 
-5. PC 收到消息以后，同样使用相同的规则生成 MS，解密消息，验证消息摘要，正确，就开始正常对称加密通信。
+其中客户端校验证书的 **4 个关键检查项**：
+- **完整证书链信任**：`Leaf（终端证书） → Intermediate CA（中间 CA） → Root CA（操作系统/浏览器预置根 CA）`；
+- **SAN（Subject Alternative Name，使用者备用名称）**：当前访问的域名必须精准匹配证书声明的 SAN 列表（或通配符）；
+- **有效期**：当前时间必须在 `Not Before` 与 `Not After` 之间；
+- **吊销状态**：通过 **CRL（Certificate Revocation List，证书吊销列表）** 或 **OCSP（Online Certificate Status Protocol，在线证书状态协议）** 确认证书未因私钥泄露等原因被提前作废。
+
+---
+
+## 五、SSL/TLS 协议与 HTTPS 详解
+
+**HTTPS（Hypertext Transfer Protocol Secure，超文本传输安全协议）** 是在 HTTP 与 TCP 之间插入 **TLS（Transport Layer Security，传输层安全协议）** 所构建的安全通信协议。
+
+### 分层与端口纠偏（务必牢记！）
+
+1. **传输层是 L4，不是 L3！** TCP/UDP 属于 **L4（传输层）**（IP 属于 L3 网络层）。无论 HTTP 还是 HTTPS，建立传输前都需要先完成 **TCP 三次握手**。
+2. **TLS 所在层次**：在 **OSI 七层模型**中，TLS **横跨 L5（会话层）和 L6（表示层）**；在 **TCP/IP 四层模型**中，它位于 **传输层（TCP）与应用层（HTTP）之间**。
+3. **灾难级误区澄清：HTTPS 全程使用 TCP 443 端口！** TLS 握手**与**后续加密后的 HTTP 请求/响应，**全部在同一条 TCP 443 连接上完成**，**绝对不会**在握手完成后切换到 80 端口！
+4. **协议演进现状**：**SSL 1.0 / 2.0 / 3.0** 以及 **TLS 1.0 / 1.1** 存在严重安全漏洞，均已被全面废弃（RFC 8996）。现代互联网生产环境应仅启用 **TLS 1.2** 与 **TLS 1.3**。
+
+下面是一张经典 TLS 通信流程动画示意图：
 
 ![tls通信.gif](tls通信.gif)
 
----
+### 关键安全演进：为什么废除静态 RSA 密钥交换与 TLS 压缩？
 
-### SSL/TLS 握手概述
+- **静态 RSA 密钥交换被淘汰（无 PFS）**：早期 TLS 1.2 允许客户端生成“预主密码（Pre-Master Secret）”并用证书里的 RSA 公钥加密发送。这会导致一个致命隐患：缺少 **PFS（Perfect Forward Secrecy，前向安全性）**——一旦服务器私钥在多年后泄露，攻击者就能解密过去录制下来的**全部**历史通信流量！因此 **TLS 1.3 已彻底废除静态 RSA 密钥交换**，现代 TLS 1.2 与 1.3 均主打 **ECDHE（Elliptic Curve Diffie-Hellman Ephemeral，临时椭圆曲线迪菲-赫尔曼）** 算法：每次会话都生成一次性临时密钥对，用完即毁，即使日后长期私钥泄露也无法破解历史会话。
+- **TLS 压缩被禁用/移除**：TLS 层的报文压缩会引发 **CRIME** 旁路攻击（攻击者通过观察密文长度变化即可逐字节猜出 Cookie 等机密），因此在 TLS 1.2 中被默认禁用，在 TLS 1.3 中被彻底移除。
+- **mTLS（双向 TLS 认证）**：若服务端要求同时验证客户端身份（常见于银行、零信任内网、Kubernetes 组件间），客户端不仅要发送自己的证书，还要发送 **`CertificateVerify`** 消息——**用客户端私钥对整个握手历史消息的哈希摘要进行数字签名**（而非“用私钥加密随机字节”），证明自己真正持有对应私钥。
 
-SSL/TLS 握手使 TLS 客户机和服务器能够建立与其通信的密钥。
+### TLS 1.2（ECDHE 2-RTT）与 TLS 1.3（1-RTT）握手对比时序图
 
-本部分提供了使 TLS 客户机和服务器能够相互通信的步骤的摘要。
+> **关键扩展 `SNI`**：ClientHello 中的扩展字段是 **SNI（Server Name Indication，服务器名称指示，如 `server_name: www.baidu.com`）**，不是 `service name`。它允许同一台 IP 地址上托管多个 HTTPS 网站时，服务器能根据域名精准选出对应的证书。
 
-- 同意要使用的协议版本。
-- 选择密码算法。
-- 通过交换和验证数字证书来相互认证。
-- 使用非对称加密技术生成共享密钥，这可避免密钥分发问题。然后，TLS 将共享密钥用于消息的对称加密，这比非对称加密更快。
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端 (浏览器)
+    participant S as 服务端 (TCP 443)
 
-在概述中，TLS 握手所涉及的步骤如下所示：
+    Note over C,S: === TLS 1.2 (ECDHE，需要 2-RTT 完成握手) ===
+    C->>S: 1. ClientHello (版本, 密码套件, Random_C, SNI=example.com)
+    S-->>C: 2. ServerHello (选定套件, Random_S) + Certificate + ServerKeyExchange (ECDHE 临时公钥及签名) + ServerHelloDone
+    Note over C: 校验证书链与签名，计算 ECDHE 共享密钥
+    C->>S: 3. ClientKeyExchange (客户端 ECDHE 临时公钥) + ChangeCipherSpec + Finished (已加密)
+    Note over S: 计算相同对称会话密钥，校验 Finished
+    S-->>C: 4. ChangeCipherSpec + Finished (已加密)
+    Note over C,S: 经过 2-RTT，开始在同一条 TCP 443 连接上加密传输 HTTP 数据
 
-1. TLS 客户机发送 "client hello" 消息，该消息列出了加密信息(例如 TLS 版本)以及客户机支持的 CipherSuites(按客户机的首选顺序)。
-   该消息还包含在后续计算中使用的随机字节字符串。该协议允许 "client hello" 包含客户机支持的数据压缩方法。
+    Note over C,S: === TLS 1.3 (精简至 1-RTT，强制 PFS，移除静态 RSA 与压缩) ===
+    C->>S: 1. ClientHello (密码套件, Random_C, SNI, 直接预带 KeyShare 临时公钥)
+    Note over S: 立即算出握手密钥，从首轮响应开始即加密后续消息
+    S-->>C: 2. ServerHello (选定套件, KeyShare) + [Encrypted: Certificate + CertificateVerify + Finished]
+    Note over C: 验证证书链与签名，算出相同会话密钥并验证 Finished
+    C->>S: 3. [Encrypted: Finished] + 加密的 HTTP 请求 (1-RTT 即可发业务数据！)
+    S-->>C: 4. [Encrypted: HTTP 响应] (全程同一条 TCP 443 连接)
+```
 
-2. TLS 服务器通过 "server hello" 消息进行响应，该消息包含服务器从客户机提供的列表中选择的 CipherSuite（密码套件），会话标识和另一个随机字节字符串。
-   服务器还会发送其数字证书。如果服务器需要用于客户机认证的数字证书，那么服务器将发送 "客户机证书请求"，其中包含支持的证书类型以及可接受认证中心 (CA) 的专有名称的列表。
+### TLS 1.2 vs TLS 1.3 核心差异速查表
 
-3. TLS 客户机验证服务器的数字证书（提取服务器公钥）。
-
-4. TLS 客户机发送随机字节字符串，该字符串使客户机和服务器都能够计算要用于加密后续消息数据的密钥。
-   随机字节字符串本身使用服务器的公钥进行加密。
-
-5. 如果 TLS 服务器发送了 "客户机证书请求"，那么客户机将发送使用客户机专用密钥加密的随机字节字符串以及客户机的数字证书，或者发送 "无数字证书警报"。
-   此警报仅为警告，但对于某些实现，如果客户机认证是必需的，那么握手将失败。
-
-6. TLS 服务器将验证客户机的证书。
-
-7. TLS 客户机向服务器发送一条 "已完成" 消息，该消息使用密钥加密，指示握手的客户机部分已完成。
-
-8. TLS 服务器向客户机发送一条 "已完成" 消息，该消息使用密钥加密，指示握手的服务器部分已完成。
-
-在 TLS 会话期间，服务器和客户机现在可以交换使用共享密钥对称加密的消息。
-
----
-
-### 注意
-
-SSL 验证使用 **443** 端口，浏览器看到 HTTPS，就会把验证消息发到服务端的 443 端口。
-
-验证完毕后，使用 80 端口进行数据传输。
-
-3 次握手是 3 层传输层概念，HTTP/HTTPS 是应用层，因此，无论是 HTTP 还是 HTTPS 进行通信，都需要 TCP 协议的 3 次握手，只是 HTTPS 在 5 层会话层做了一次 SSL/TLS 验证。
-
-HTTP 的数据包经过 SSL/TLS 的封装后，都会扔给下层传输层去切片传输，传输之前都要经过 TCP 握手连接。
-
-3 次握手是传输层的概念，HTTPS 通常是 SSL + HTTP 的简称，SSL 下层通常还是 TCP，因此需要 3 次握手。
-
----
-
-## HTTPS
-
-由 HTTP 加上 TLS/SSL 协议构建的可进行加密传输、身份认证的网络协议，主要通过数字证书、加密算法、非对称密钥等技术完成互联网数据传输加密，实现互联网传输安全保护。
-
-**SSL 证书**是数字证书的一种，因为配置在服务器上也称为服务器 SSL 证书，遵守 SSL 协议，由受信任的数字证书颁发机构 CA 在验证服务器身份后颁发的一种数字证书。
-
-证书服务还是收费的。
-
-用户通过 HTTP 协议访问网站时，浏览器和服务器之间是明文传输。服务器安装 SSL 后，使用 HTTPS 加密协议访问网站，可激活客户端浏览器到网站服务器间的"SSL"加密信道。
-
-SSL/TLS 协议属于会话层协议。
-
----
-
-### 客户端发送 Client Hello 包含以下信息
-
-- **SSL/TLS version**：1.2（协议版本）
-- **Cipher Suites**：（支持的加解密算法族）
-- **Random**：（客户端生产随机数 random_Client）
-- **Session ID**：（如果之前建立过 HTTPS 且服务器返回 SID，则发送时会有值）
-- **Extension**：（扩展数据 如：service name：www.baidu.com）
-
----
-
-### 服务端响应 Server Hello
-
-- **Random**：服务端生产的随机数 random_Server
-- **Session ID**：分为三种情况
-  1. 恢复 Session ID：如果 Client Hello 里面的 Session ID 在服务端有缓存，服务器端会尝试恢复这个 Session。
-  2. 新建 Session ID：如果 Client Hello 里面的 Session ID 是空值，或者 Client Hello 里面的 Session ID 没有对应的缓存，此时服务器就会新建一个 Session ID 给客户端。
-  3. null：服务器端不希望 Session 被恢复，因此 Session ID 为空。
-- **Cipher Suite**：（在 Client Hello 里面，客户端给出了多个加解密族，服务端挑其中选一个）
-- **Server Certificate**：服务端证书
+| 对比维度 | TLS 1.2（现代推荐配置） | TLS 1.3（RFC 8446，当前最佳） |
+|----------|------------------------|------------------------------|
+| **首次握手耗时** | **2-RTT**（往返两次） | **1-RTT**（首轮即预带 `KeyShare` 临时公钥） |
+| **会话恢复** | Session ID / Session Ticket（1-RTT） | **PSK（预共享密钥）**，支持 **0-RTT** 早期数据（注意需防重放攻击，仅用于幂等请求） |
+| **密钥交换** | 支持静态 RSA（不推荐）与 ECDHE | **强制要求 ECDHE / DHE**（原生保障 PFS） |
+| **加密套件** | 组合复杂，含大量已废弃弱算法（RC4/3DES/CBC） | 精简至仅 **5 个**强 **AEAD** 套件（如 `TLS_AES_128_GCM_SHA256`、`TLS_CHACHA20_POLY1305_SHA256`） |
+| **证书传输保密性** | 握手证书默认**明文**发送 | `ServerHello` 之后的证书与签名消息**全部加密** |
+| **压缩支持** | 默认禁用（防 CRIME） | **彻底移除** |

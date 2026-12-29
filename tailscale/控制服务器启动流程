@@ -1,21 +1,61 @@
-cmd/tailscale/tailscale.go main
+# Tailscale `tailscale web` 启动调用链（勘误版）
 
-cmd/tailscale/cli/cli.go func Run(args []string)
-	rootCmd := newRootCmd()
-		nilOrCall(maybeWebCmd)
-			cmd/tailscale/cli/web.go
-				Exec: runWeb,
-					webServer, err := web.NewServer(opts)
-						s.apiHandler, metric = s.modeAPIHandler(s.mode)
-							return http.HandlerFunc(s.serveAPI), "web_client_initialization"
+> [!NOTE]
+> 本文已整理为完整规范文档，包含 Tailscale 三大核心组件对比与控制面/数据面全景时序图，详见：`../VPN与零信任/控制服务器启动流程.md`。
 
+---
 
+## 重要勘误说明
 
+1. **组件身份误标（严重张冠李戴）**：  
+   以下源码调用链**并不是** Tailscale **控制服务器（Control Server）**的启动流程！Tailscale 官方控制服务器闭源（开源替代为 **Headscale**），并不位于 `cmd/tailscale/` 客户端仓库路径下。  
+   实际上，`cmd/tailscale/cli/web.go` 是 **`tailscale web` 本地节点 Web 管理界面客户端**，它只通过本地套接字（LocalAPI）操作本机的 `tailscaled` 守护进程。
+2. **调用时机误标**：  
+   原笔记将 `runWeb → web.NewServer → modeAPIHandler → serveAPI` 缩进在 `newRootCmd()` 之下，容易让人误以为命令树初始化时就已经启动了 Web Server。真实情况是：**`newRootCmd()` 仅注册子命令并绑定回调 `Exec: runWeb`；真正执行 `runWeb` 及创建 HTTP Server 发生在 `rootCmd.Run(ctx)` 解析参数命中 `web` 子命令之后。**
 
+---
 
+## 错误理解 vs 真实调用时机对比
 
-	err = rootCmd.Run(context.Background())
+```text
+[原错误层级（混淆了“注册”与“执行”时机）]
+newRootCmd()
+  -> nilOrCall(maybeWebCmd)
+    -> Exec: runWeb -> web.NewServer() -> modeAPIHandler() -> serveAPI()   (错：此时未执行)
+err = rootCmd.Run(context.Background())
 
+[真实执行顺序（两阶段分离）]
+阶段 1（注册回调）:
+  cmd/tailscale/tailscale.go: main()
+    -> cmd/tailscale/cli/cli.go: Run(args)
+      -> newRootCmd()
+        -> nilOrCall(maybeWebCmd)  [仅绑定 web 子命令的 Exec: runWeb 回调]
 
+阶段 2（命中子命令后执行）:
+  err = rootCmd.Run(context.Background())
+    -> 解析参数命中 "web"
+    -> cmd/tailscale/cli/web.go: runWeb()
+      -> web.NewServer(opts)
+        -> s.modeAPIHandler(s.mode)
+          -> return http.HandlerFunc(s.serveAPI), "web_client_initialization"
+```
 
+---
 
+## 简化时序图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Main as cmd/tailscale/main
+    participant CLI as cli.Run() / newRootCmd()
+    participant Web as web.Server(runWeb)
+    participant Daemon as tailscaled(LocalAPI)
+
+    Main->>CLI: 1. cli.Run(args)
+    CLI->>CLI: 2. newRootCmd() 注册 web 子命令(仅绑定 Exec = runWeb)
+    CLI->>Web: 3. rootCmd.Run(ctx) 解析命中 "web"，调用 runWeb()
+    Web->>Web: 4. web.NewServer(opts) -> modeAPIHandler() -> serveAPI
+    Web->>Daemon: 5. 浏览器请求经 LocalAPI(Unix Socket/Named Pipe) 访问本机 tailscaled
+    Daemon-->>Web: 6. 返回本机节点状态或执行结果
+```
