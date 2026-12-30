@@ -62,25 +62,35 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph Inner["内层明文输入"]
-        PlainIP["明文 IP 包<br/>10.0.0.2 -> 1.2.3.4"]
+        PlainIP["明文业务 IP 包<br/>10.0.0.2 -> 1.2.3.4"]
     end
 
     subgraph WGEngine["WireGuard 引擎 (内核驱动 / wireguard-go)"]
         Lookup["1. 按目的 IP 查 AllowedIPs<br/>找到 Peer 公钥与 Endpoint"]
-        Staged[("2. 若无有效会话密钥<br/>入 Staged Packet Queue<br/>异步触发 1-RTT 握手")]
-        Encrypt["3. ChaCha20-Poly1305 AEAD 加密明文载荷<br/>4. 封装 WG Transport Data 头 (Type/Index/Counter)<br/>+ 16B Poly1305 Tag"]
-        Lookup --> Staged --> Encrypt
+        HasKey{"2. 是否有有效会话密钥？<br/>(未握手或满 180s 已过期)"}
+        Staged[("2a. Staged Packet Queue<br/>暂存明文业务包，防止首包丢失<br/>(此时不发业务数据)")]
+        HsInit["2b. 构造独立握手请求 Type 1 (148B)<br/>纯控制包，不含任何业务数据"]
+        DeriveKey["2c. 收到对端 Type 2 (92B) 响应后<br/>派生会话密钥 T_send / T_recv"]
+        Encrypt["3. ChaCha20-Poly1305 AEAD 加密明文载荷<br/>封装独立业务包 Type 4 (16B 头 + 16B Tag)"]
+        Lookup --> HasKey
+        HasKey -->|"是：已有密钥 (快路径)"| Encrypt
+        HasKey -->|"否：先暂存业务首包"| Staged
+        HasKey -.->|"否：同时触发 1-RTT 握手"| HsInit
+        Staged -->|"密钥就绪后取出暂存明文包"| Encrypt
+        DeriveKey -.->|"提供发送密钥 T_send"| Encrypt
     end
 
     subgraph OuterStack["外层物理网络协议栈"]
         UDPSock["物理 UDP Socket<br/>0.0.0.0:51820 或随机端口<br/>已打 Fwmark 或绑定物理接口"]
-        OuterEncap["内核传输层加 UDP 头<br/>路由查找选 eth0 + 加外层 IP 头<br/>本机物理内网 IP -> 203.0.113.5"]
-        PhyNIC["物理网卡发送至上级 NAT 与公网"]
+        OuterEncap["内核加外层 UDP 头<br/>路由选 eth0 + 加外层 IP 头<br/>本机物理内网 IP -> 203.0.113.5"]
+        PhyNIC["物理网卡 -> 上级 NAT -> 公网 Peer"]
         UDPSock --> OuterEncap --> PhyNIC
     end
 
     PlainIP --> Lookup
-    Encrypt --> UDPSock
+    HsInit -->|"UDP 包 ①：纯握手包 Type 1 (148B)"| UDPSock
+    PhyNIC -.->|"UDP 包 ②：对端回包 Type 2 (92B)"| DeriveKey
+    Encrypt -->|"UDP 包 ③：独立业务密文包 Type 4"| UDPSock
 ```
 
 关键处理步骤：
@@ -90,8 +100,11 @@ flowchart TB
    - 用户态 `wireguard-go` 从 `/dev/net/tun` FD（Linux）或 `utun` 控制套接字（macOS）将明文 IP 包读入用户空间。
 2. **Cryptokey Routing 查找**：按**目的 IP `1.2.3.4`** 最长前缀匹配查出对应的 Peer 公钥及 `Endpoint`。
 3. **懒加载握手与暂存队列（Staged Packet Queue）**：
-   - 若当前没有与该 Peer 协商好的有效会话密钥（或密钥已满 180 秒过期），WireGuard **不会直接丢弃当前业务包**，而是将其放入该 Peer 的 **Staged Packet Queue（暂存包队列，容量有限，队列满时淘汰旧包）**，同时立即向 `Endpoint` 发出 `Type 1 Handshake Initiation`（148 字节）。
-   - 待收到 `Type 2 Handshake Response`（92 字节）派生出会话密钥后，WireGuard 立刻将暂存队列里的业务包加密发出（以此隐式确认 1-RTT 握手完成）。
+   > [!IMPORTANT]
+   > **关键区分：握手包（`Type 1` / `Type 2`）与业务首包（`Type 4`）是完全独立的 UDP 报文，绝不会合并发送。** 首次发包（或密钥满 180 秒过期）时，网络上会先后发出 **3 个彼此独立的 UDP 包**：
+   - **UDP 包 ①（纯握手请求）**：`Type 1 Handshake Initiation`（固定 **148 字节**）。此时因为还没有会话密钥、无法加密业务包，WireGuard 会先把明文业务包扣留在本地 **Staged Packet Queue（暂存包队列，容量有限，队列满时淘汰旧包）** 中**不发送**，同时单独向 `Endpoint` 发出不含任何业务数据的 `Type 1` 握手包。
+   - **UDP 包 ②（纯握手响应）**：对端回复 `Type 2 Handshake Response`（固定 **92 字节**），同样**不含任何业务数据**。客户端校验通过后，派生出双向会话密钥（`T_send` / `T_recv`）。
+   - **UDP 包 ③（独立加密业务包）**：密钥就绪后，WireGuard 才从暂存队列中取出刚才扣留的明文业务包，用 `T_send` 加密并封装成独立的 `Type 4 Transport Data` UDP 包发出。**所谓“隐式确认 1-RTT 握手完成”，是指对端成功解密这第 1 个 `Type 4` 数据包后就顺便确认了握手完成**（无需像传统 3 次握手那样额外再发一条纯 ACK 控制包；若极端情况下此时没有业务包可发，客户端才会补发一个空载荷的 `Type 4` Keepalive 包来完成确认）。
 4. **AEAD 加密与封装**：
    - 使用协商好的发送方向会话密钥（`T_send`）通过 **ChaCha20-Poly1305** 加密明文 IP 包（先零填充至 16 字节对齐）。
    - 报头使用官方规范字段：**`Type`（1B = `4`）、`Reserved`（3B）、`Receiver Index`（4B）、`Counter`（8B 64 位单调递增防重放计数器）**，密文末尾附带 **16 字节 Poly1305 Auth Tag**。
@@ -108,26 +121,35 @@ sequenceDiagram
     participant App as 本地应用
     participant Stack as 内核协议栈(路由/L4/L3)
     participant WG as WireGuard引擎(wg0/wireguard-go)
+    participant Q as 暂存队列(Staged Queue)
     participant Peer as 对端 Peer(203.0.113.5:51820)
 
-    App->>Stack: 1. 发起连接至 1.2.3.4:443
-    Stack->>Stack: 2. 路由查表命中 wg0，先选定源 IP=10.0.0.2 再构造 TCP/IP 头
-    Stack->>WG: 3. 递交明文 IP 包(10.0.0.2 → 1.2.3.4)
-    WG->>WG: 4. 查 AllowedIPs 定位目标 Peer 公钥与 Endpoint
+    Note over App,WG: 阶段一：应用发包进入虚拟接口（内层明文）
+    App->>Stack: 发起连接至 1.2.3.4:443
+    Stack->>Stack: 路由查表命中 wg0，先选定源 IP=10.0.0.2 再构造 TCP/IP 头
+    Stack->>WG: 递交明文业务 IP 包(10.0.0.2 → 1.2.3.4)
+    WG->>WG: 查 AllowedIPs 定位目标 Peer 公钥与 Endpoint
 
-    alt 无有效会话密钥(首次发包或满 180s 已过期)
-        WG->>WG: 5a. 将明文包压入 Staged Packet Queue 暂存
-        WG->>Stack: 5b. 发送 Type 1 Initiation(148B)，Socket 带 Fwmark/IP_BOUND_IF
-        Stack->>Peer: 5c. 跳过 wg0 路由，经物理网卡发出 UDP 握手包
-        Peer-->>Stack: 5d. 返回 Type 2 Response(92B)
-        Stack-->>WG: 5e. 交付响应包，派生收发会话密钥(T_send / T_recv)
-        WG->>WG: 5f. 取出 Staged Packet Queue 中暂存的明文包
+    alt 无有效会话密钥（首次发包或满 180s 已过期）
+        WG->>Q: 扣留业务首包：存入 Staged Packet Queue（暂不发送）
+        Note over WG,Peer: UDP 包 ①：纯握手请求（Type 1，不含任何业务数据）
+        WG->>Stack: 发送独立握手包 Type 1 Initiation (148B)，Socket 带 Fwmark/IP_BOUND_IF
+        Stack->>Peer: 跳过 wg0 路由，经物理网卡发出 Type 1 UDP 握手包
+        Note over WG,Peer: UDP 包 ②：纯握手响应（Type 2，不含任何业务数据）
+        Peer-->>Stack: 返回独立握手响应 Type 2 Response (92B)
+        Stack-->>WG: 交付 Type 2 响应包
+        WG->>WG: 校验响应并派生双向会话密钥 (T_send / T_recv)
+        Q-->>WG: 密钥就绪，从暂存队列取出刚才的明文业务首包
+    else 已有有效会话密钥（正常快路径）
+        Note over WG: 跳过暂存与握手，直接使用现有 T_send 密钥
     end
 
-    WG->>WG: 6. ChaCha20-Poly1305 加密并加 16B WG 头(Type/Index/Counter)与 16B Tag
-    WG->>Stack: 7. 经物理 UDP Socket 发送(带 Fwmark 防环路)
-    Stack->>Stack: 8. 传输层加 UDP 头，查 main 表走 eth0，加外层物理内网 IP 头
-    Stack->>Peer: 9. 经物理网卡及 NAT 发往公网 203.0.113.5:51820
+    Note over WG,Peer: 阶段三 / UDP 包 ③：独立加密业务包（Type 4，与握手包完全分开）
+    WG->>WG: 使用 T_send 执行 ChaCha20-Poly1305 加密，封装 Type 4 头(16B) + Tag(16B)
+    WG->>Stack: 经物理 UDP Socket 发送独立 Type 4 密文包（带 Fwmark/IP_BOUND_IF 防环路）
+    Stack->>Stack: 加外层 UDP 头，查 main 表走 eth0，加外层物理内网 IP 头
+    Stack->>Peer: 经物理网卡及 NAT 发往公网 203.0.113.5:51820
+    Note right of Peer: 成功解密首个 Type 4 包即隐式确认握手完成，解出内层明文继续转发
 ```
 
 ---

@@ -93,11 +93,58 @@ network:
 
 编写规则前，先理清 Netfilter（Linux 内核网络包过滤框架）中报文经过**四张表**与**五条链**的标准顺序：
 
-- **表（Table）优先级（同一条链内）**：`raw` → `mangle` → `nat` → `filter`
-- **常用链（Chain）路径**：
-  - **发往本机**：`PREROUTING` → 路由决策 → `INPUT` → 本机进程
-  - **经过本机转发（节点 B 的核心路径）**：`PREROUTING`（DNAT 在此执行） → **路由决策** → `FORWARD`（filter 放行在此执行） → `POSTROUTING`（SNAT/MASQUERADE 在此执行）
-  - **本机主动发出**：本机进程 → 路由决策 → `OUTPUT` → `POSTROUTING`
+```mermaid
+flowchart LR
+    NICIn["入站网卡<br/>enp0s5"]
+    Pre["PREROUTING 链<br/>raw -> mangle -> nat(DNAT)"]
+    InRoute{"入站路由决策<br/>ip_route_input()"}
+
+    subgraph LocalPath["本机收发路径（路径 A / C）"]
+        direction LR
+        Input["INPUT 链<br/>mangle -> filter"]
+        App(["用户态 App<br/>SSH / Nginx / curl<br/>Socket 收包 & 主动发包"])
+        OutRoute{"出站路由<br/>ip_route_output()"}
+        Output["OUTPUT 链<br/>raw -> mangle -> nat -> filter"]
+        Input -->|"交付本机"| App
+        App -->|"主动发包 / 回包"| OutRoute
+        OutRoute --> Output
+    end
+
+    Fwd["FORWARD 链 · 节点 B 核心<br/>mangle -> filter<br/>(需 ip_forward=1)"]
+    Post["POSTROUTING 链<br/>mangle -> nat(SNAT / 还原)"]
+    NICOut["出站网卡<br/>enp0s6 / enp0s5"]
+
+    NICIn --> Pre --> InRoute
+    InRoute -->|"A: 目标本机"| Input
+    InRoute -->|"B: 跨网段转发"| Fwd
+    Output --> Post
+    Fwd --> Post
+    Post --> NICOut
+```
+
+> [!TIP]
+> **四表五链速记顺口溜**（表优先级口诀：**生 `raw` → 改 `mangle` → 转 `nat` → 滤 `filter`**）
+>
+> **按“链”查表（实战最常用）**：
+> - **路由前（`PREROUTING`）**：**生、改、转**（`raw → mangle → nat`，只改目的不做滤）
+> - **入与转（`INPUT` / `FORWARD`）**：**只改、滤**（`mangle → filter`，安心拦截不转生）
+> - **本机出（`OUTPUT`）**：**四表全**（`raw → mangle → nat → filter`，唯一四表齐上阵）
+> - **路由后（`POSTROUTING`）**：**只改、转**（`mangle → nat`，出门前夕只换源）
+>
+> **按“表”记链（四句反推，永不记混）**：
+> - **改头 `mangle` 最勤快**，五条链上全都在；
+> - **过滤 `filter` 守中间**，入（`INPUT`）转（`FORWARD`）出（`OUTPUT`）里把关严；
+> - **转换 `nat` 管前后出**，路由前（DNAT）后（SNAT）加本出；
+> - **原始 `raw` 抢两源头**，只在刚进（`PREROUTING`）和刚出（`OUTPUT`）——进 Conntrack 前先截胡。
+
+| 表（优先级高 → 低） | 挂载的链（Chain） | 核心职责 |
+| :--- | :--- | :--- |
+| **`raw`**（最高） | `PREROUTING`、`OUTPUT` | 决定数据包是否跳过 Conntrack 连接跟踪（`NOTRACK`） |
+| **`mangle`** | 全部 5 条链 | 修改报文头标记（TOS/DSCP、TTL、Fwmark 等） |
+| **`nat`** | `PREROUTING`、`OUTPUT`、`POSTROUTING` | 执行地址与端口转换（DNAT / SNAT / MASQUERADE） |
+| **`filter`**（默认表） | `INPUT`、`FORWARD`、`OUTPUT` | 执行包过滤决策（`ACCEPT` / `DROP` / `REJECT`） |
+
+> 注：现代 Linux 内核还支持在 `INPUT` 链上使用 `nat` 表（较罕见），并可选第 5 张 `security` 表用于 SELinux / AppArmor 强制访问控制。
 
 > **关键认知**：**DNAT（Destination NAT，目的地址转换）** 必须写在 `nat` 表的 `PREROUTING` 链，因为内核必须在**路由决策之前**把目的 IP 改写成内网地址 `10.37.129.24`，这样路由表才能正确决定把包从内网口 `enp0s6` 转发出去。
 

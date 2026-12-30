@@ -30,30 +30,40 @@
 sequenceDiagram
     autonumber
     participant Client as 客户端(10.0.0.2)
+    participant Kernel as 服务端内核协议栈(eth0/Netfilter/路由)
     participant WG as 服务端 wireguard-go
     participant TUN as TUN 接口(wg0/utun)
-    participant Kernel as 服务端内核协议栈(Netfilter/路由)
     participant Pub as 公网目标(8.8.8.8)
 
-    Note over Client,Pub: 去程：接收密文 → 解密与多层校验 → 写 TUN → 正确内核转发顺序
-    Client->>WG: 1. 外层 UDP 密文包(目标 UDP :51820)
-    WG->>WG: 2. Poly1305 验签 + Counter 防重放窗口 + 180s 有效期检查
-    WG->>WG: 3. ChaCha20 解密得内层明文包(SRC=10.0.0.2, DST=8.8.8.8)
-    WG->>WG: 4. 非 Keepalive 空包，且 SRC(10.0.0.2) 匹配该 Peer 的 AllowedIPs
-    WG->>TUN: 5. write(tun_fd) 写入明文包(macOS 需加 4B 协议族头)
-    TUN->>Kernel: 6. 内核收包：PREROUTING(Conntrack) → 路由决策(ip_route_input)
-    Note right of Kernel: 反向路径检查(rp_filter)需能匹配 10.0.0.2/32 dev wg0！
-    Kernel->>Kernel: 7. ip_forward(): 检 net.ipv4.ip_forward==1，TTL 减 1
-    Kernel->>Kernel: 8. FORWARD 链放行 → POSTROUTING(SNAT/MASQUERADE) 改 SRC=203.0.113.1
-    Kernel->>Pub: 9. 经物理网卡 eth0 发往公网 8.8.8.8
+    Note over Kernel,WG: 注：Linux 内核原生 wg0 逻辑完全一致，仅省去用户态 read/write 拷贝
+    Note over Client,Pub: 去程阶段一：外层 UDP 密文入站与多层校验
+    Client->>Kernel: 外层 UDP 密文包 (Client 公网 IP -> 203.0.113.1:51820)
+    Kernel->>WG: 经物理网卡 eth0 与本机 UDP :51820 Socket 交付 wireguard-go
 
-    Note over Client,Pub: 回程：Conntrack 逆向还原 → 路由回 wg0 → 加密回客户端
-    Pub-->>Kernel: 10. 响应包返回(SRC=8.8.8.8, DST=203.0.113.1)
-    Kernel->>Kernel: 11. PREROUTING 命中 Conntrack，逆向还原 DST=10.0.0.2
-    Kernel->>Kernel: 12. 路由查找命中 10.0.0.2/32 dev wg0，经 FORWARD 链进入 wg0
-    Kernel->>TUN: 13. 推送响应明文包(8.8.8.8 → 10.0.0.2)至 TUN
-    TUN->>WG: 14. read(tun_fd) 读取明文包，按目的 IP 10.0.0.2 查 AllowedIPs
-    WG->>Client: 15. ChaCha20-Poly1305 加密并经外层 UDP 发回客户端
+    alt Type 1/2/3 控制包、校验失败 或 0B Keepalive 空包
+        Note over WG: Type 1/2/3 交握手与 Cookie 控制面处理；任一校验失败静默丢弃；0B Keepalive 直接消费刷新会话（均不写入 TUN）
+    else 合法 Type 4 业务数据包
+        WG->>WG: 查 Receiver Index 与 180s 有效期，执行 ChaCha20-Poly1305 AEAD 验签与解密
+        WG->>WG: 验签通过后：校验并更新 Counter 防重放窗口 + 更新漫游 Endpoint
+        WG->>WG: 非 0B Keepalive，且内层 SRC(10.0.0.2) 匹配该 Peer 的 AllowedIPs
+        WG->>TUN: write(tun_fd) 写入内层明文包 (SRC=10.0.0.2, DST=8.8.8.8；macOS 需加 4B 协议族头)
+
+        Note over TUN,Pub: 去程阶段二：内核接管明文包，按正确顺序执行路由、转发与 SNAT
+        TUN->>Kernel: 内核收包：PREROUTING(Conntrack 建表) → 路由决策 ip_route_input()
+        Note right of Kernel: 严格 rp_filter=1 在此反查 10.0.0.2/32 dev wg0，缺路由直接静默丢弃
+        Kernel->>Kernel: ip_forward(): 检 net.ipv4.ip_forward==1 且 TTL>1，执行 TTL 减 1
+        Kernel->>Kernel: FORWARD 链放行 → POSTROUTING(SNAT/MASQUERADE) 改 SRC=203.0.113.1
+        Kernel->>Pub: 经物理网卡 eth0 发往公网 (SRC=203.0.113.1, DST=8.8.8.8)
+
+        Note over Client,Pub: 回程：公网响应 → Conntrack 逆向还原 → 路由回 wg0 → 加密回客户端
+        Pub-->>Kernel: 公网响应包返回 eth0 (SRC=8.8.8.8, DST=203.0.113.1)
+        Kernel->>Kernel: PREROUTING 命中 Conntrack，逆向还原 DST=10.0.0.2
+        Kernel->>Kernel: 路由查找命中 10.0.0.2/32 dev wg0 → ip_forward() → FORWARD 链(ESTABLISHED 放行)
+        Kernel->>TUN: 推送响应明文包 (SRC=8.8.8.8, DST=10.0.0.2) 至 TUN
+        TUN->>WG: read(tun_fd) 读取明文包，按目的 IP 10.0.0.2 查 AllowedIPs 定位 Peer
+        WG->>Kernel: ChaCha20-Poly1305 加密封装 Type 4，经物理 UDP Socket 发送
+        Kernel->>Client: 经物理网卡 eth0 发回外层 UDP 密文包 (203.0.113.1:51820 -> Client 公网 IP)
+    end
 ```
 
 ---
@@ -62,11 +72,44 @@ sequenceDiagram
 
 ### 阶段 1：写入 TUN 前的所有丢包 / 直接消费原因
 
+```mermaid
+flowchart TB
+    subgraph WGIngress["服务端 WireGuard 入站解密与校验管线"]
+        UdpIn["外层 UDP 包抵达 :51820"]
+        TypeDec{"1. 解析报文 Type"}
+        CtrlPath["Type 1 / 2 / 3 握手与 Cookie<br/>交由控制面处理，不写入 TUN"]
+        IdxCheck{"2. 查 Receiver Index<br/>密钥存在且未满 180s？"}
+        AeadCheck{"3. ChaCha20-Poly1305<br/>AEAD 验签与解密通过？"}
+        ReplayCheck{"4. 64 位 Counter<br/>通过防重放滑动窗口？"}
+        UpdateState["更新防重放窗口与漫游 Endpoint<br/>(必须在验签通过后执行)"]
+        KeepaliveDec{"5. 明文载荷长度 == 0B？"}
+        ConsumeKA["Keepalive / 握手确认空包<br/>直接消费，不写入 TUN"]
+        SrcCheck{"6. 内层源 IP 匹配该 Peer<br/>的 AllowedIPs？"}
+        DropPkt["静默丢弃<br/>(不写入 TUN，不回报错)"]
+        WriteTun["write(tun_fd) 写入 TUN/utun<br/>(交由 OS 内核协议栈处理)"]
+
+        UdpIn --> TypeDec
+        TypeDec -->|"Type 1/2/3"| CtrlPath
+        TypeDec -->|"Type 4 (Transport Data)"| IdxCheck
+        IdxCheck -->|"否"| DropPkt
+        IdxCheck -->|"是"| AeadCheck
+        AeadCheck -->|"否"| DropPkt
+        AeadCheck -->|"是"| ReplayCheck
+        ReplayCheck -->|"否"| DropPkt
+        ReplayCheck -->|"是"| UpdateState
+        UpdateState --> KeepaliveDec
+        KeepaliveDec -->|"是"| ConsumeKA
+        KeepaliveDec -->|"否"| SrcCheck
+        SrcCheck -->|"否"| DropPkt
+        SrcCheck -->|"是"| WriteTun
+    end
+```
+
 除了“源 IP 不在 `AllowedIPs` 中”之外，以下任何一条都会让数据包在**进入 TUN 之前**就被丢弃或直接消费掉（这是排错时极易漏掉的清单）：
 
 1. **Receiver Index 未知或密钥已过期（180 秒）**：报文携带的密钥索引不存在，或对应会话密钥已超过 `REJECT_AFTER_TIME = 180s`（或消息数超限）被作废。
-2. **Poly1305 验签失败**：密文或 16 字节关联报头在传输中被篡改、损坏或密钥不匹配，认证失败直接丢弃。
-3. **重放窗口拦截（Replay Protection）**：报头中的 64 位 `Counter` 重复或落后于接收端滑动窗口（Sliding Window），直接丢弃。
+2. **Poly1305 验签失败**：密文或 16 字节关联报头在传输中被篡改、损坏或密钥不匹配，认证失败直接丢弃。**注意：防重放窗口更新与漫游 Endpoint 更新都必须在 Poly1305 AEAD 验签通过之后执行**，否则伪造包会毒化滑动窗口或劫持 Peer 的公网地址。
+3. **重放窗口拦截（Replay Protection）**：验签通过后检查报头中的 64 位 `Counter`；若重复或落后于接收端滑动窗口（Sliding Window），直接丢弃且不更新状态。
 4. **Keepalive 空包直接消费**：解密后如果明文载荷长度为 **0 字节**（整包 32 字节），说明它是保活/握手确认空包；此时协议栈已完成会话刷新与漫游 Endpoint 更新，**直接消费掉，不会写入 TUN 设备**。
 5. **Cryptokey Routing 源 IP 校验失败**：解密出的明文包源 IP（如 `10.0.0.2`）未出现在发送方 Peer 的 `AllowedIPs` 中（或被最长前缀匹配归属给了另一个 Peer），静默丢弃以防 IP 欺骗。
 
@@ -84,20 +127,40 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    subgraph Netfilter["Linux 内核 Netfilter 与路由转发管线"]
-        PreRouting["PREROUTING 链<br/>含 Conntrack 与 DNAT"]
-        RouteDec{"路由决策<br/>ip_route_input()"}
+    subgraph OutboundNF["去程：TUN 明文包注入内核 → 路由转发与 SNAT"]
+        TunIn["TUN 接口 (wg0/utun) 注入明文包<br/>SRC=10.0.0.2, DST=8.8.8.8"]
+        PreRouting["1. PREROUTING 链<br/>Conntrack 跟踪与 DNAT"]
+        RouteDec{"2. 路由决策 ip_route_input()<br/>含反向路径检查 rp_filter"}
+        DropRp["静默丢弃<br/>rp_filter=1 且缺 10.0.0.2/32 dev wg0<br/>(连 FORWARD 链都进不去)"]
         LocalIn["本地递交 (INPUT 链)<br/>交付本机 Socket"]
-        IpFwd["ip_forward()<br/>检查 net.ipv4.ip_forward == 1，TTL - 1"]
-        FwdChain["FORWARD 链<br/>防火墙过滤规则检查"]
-        PostRoute["POSTROUTING 链<br/>执行 SNAT / MASQUERADE<br/>源 IP 改为出口网卡 IP"]
-        Eth0Out["物理网卡 eth0<br/>发送至公网"]
+        FwdCheck{"3. ip_forward()<br/>ip_forward==1 且 TTL>1？"}
+        DropFwd["丢弃转发包<br/>开关关闭直接丢弃 / TTL<=1 回 ICMP 超时"]
+        FwdChain["4. FORWARD 链<br/>减 TTL 后执行防火墙规则检查"]
+        PostRoute["5. POSTROUTING 链<br/>SNAT / MASQUERADE：SRC 改为 203.0.113.1"]
+        Eth0Out["6. 物理网卡 eth0 发往公网<br/>SRC=203.0.113.1, DST=8.8.8.8"]
 
-        PreRouting --> RouteDec
+        TunIn --> PreRouting --> RouteDec
+        RouteDec -->|"rp_filter 校验失败"| DropRp
         RouteDec -->|"目的 IP 属于本机"| LocalIn
-        RouteDec -->|"目的 IP 非本机"| IpFwd
-        IpFwd --> FwdChain --> PostRoute --> Eth0Out
+        RouteDec -->|"目的 IP 非本机"| FwdCheck
+        FwdCheck -->|"否"| DropFwd
+        FwdCheck -->|"是"| FwdChain --> PostRoute --> Eth0Out
     end
+
+    subgraph ReturnNF["回程：公网响应包 → Conntrack 逆向还原 → 路由回 wg0"]
+        Eth0In["1. eth0 收到公网回包<br/>SRC=8.8.8.8, DST=203.0.113.1"]
+        RetPre["2. PREROUTING 链<br/>命中 Conntrack，逆向还原 DST=10.0.0.2"]
+        RetRoute{"3. 路由查找 ip_route_input()<br/>存在 10.0.0.2/32 dev wg0？"}
+        DropRet["回程不可达并丢弃<br/>找不到发往客户端的隧道入口"]
+        RetFwd["4. ip_forward() + FORWARD 链<br/>RELATED,ESTABLISHED 规则放行"]
+        TunOut["5. 推送回 TUN 接口 (wg0)<br/>交 wireguard-go 加密发回客户端"]
+
+        Eth0In --> RetPre --> RetRoute
+        RetRoute -->|"否"| DropRet
+        RetRoute -->|"是"| RetFwd --> TunOut
+    end
+
+    Eth0Out -.->|"公网 8.8.8.8 返回响应"| Eth0In
 ```
 
 ### 阶段 4：异网段场景必须添加返回路由（防 `rp_filter=1` 静默丢包！）
